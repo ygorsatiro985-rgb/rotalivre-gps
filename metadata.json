@@ -1,0 +1,6 @@
+{
+  "name": "RotaLivre",
+  "description": "Navegação GPS inteligente com trânsito ao vivo, radares, semáforos cadastrados, alertas comunitários, áreas de risco, transição de cidades e funcionamento offline real com mapas, busca e voz em português.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

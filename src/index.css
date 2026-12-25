@@ -1,0 +1,126 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  :root {
+    --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+    --font-body: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-body);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Leaflet overrides for clean automotive UI */
+.leaflet-container {
+  font-family: var(--font-body);
+  background: #e2e8f0;
+  outline: none;
+}
+
+.dark .leaflet-container {
+  background: #0b1120;
+}
+
+.leaflet-control-attribution {
+  font-size: 10px !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  color: #475569 !important;
+  padding: 2px 6px !important;
+  border-radius: 6px 0 0 0;
+  backdrop-filter: blur(4px);
+}
+
+.dark .leaflet-control-attribution {
+  background: rgba(15, 23, 42, 0.78) !important;
+  color: #94a3b8 !important;
+}
+
+.leaflet-control-attribution a {
+  color: #1d4ed8 !important;
+}
+
+.dark .leaflet-control-attribution a {
+  color: #60a5fa !important;
+}
+
+/* Custom Leaflet marker reset */
+.rotalivre-marker {
+  background: transparent;
+  border: none;
+}
+
+/* Custom scrollbar for clean drawers */
+.custom-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.3);
+  border-radius: 9999px;
+}
+.dark .custom-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+}
+
+/* Safe area padding helper for mobile bottom nav */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Popup dark theme support */
+.dark .leaflet-popup-content-wrapper,
+.dark .leaflet-popup-tip {
+  background: #0f172a;
+  color: #f1f5f9;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6);
+}
+.leaflet-popup-content-wrapper {
+  border-radius: 14px;
+  padding: 2px;
+}
+.leaflet-popup-content {
+  margin: 10px 12px;
+  font-family: var(--font-body);
+}
+
+/* Smooth driver marker rotation */
+.driver-arrow-inner {
+  transition: transform 0.25s linear;
+}
+@media (prefers-reduced-motion: reduce) {
+  .driver-arrow-inner {
+    transition: none;
+  }
+}
+
+/* Speed limit Brazilian plaque */
+.r19-plaque {
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
+}
+
+/* Hide number input arrows */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

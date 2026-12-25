@@ -22,6 +22,7 @@ import {
   haversineDistanceM,
   relativeMinutesAgo,
 } from '../lib/geo';
+import { getCartoTileTemplate } from '../lib/mapTiles';
 
 interface NavigationMapProps {
   darkMode: boolean;
@@ -256,13 +257,11 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       tileLayerRef.current = null;
     }
 
-    const tileUrl = darkMode
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png'
-      : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png';
+    const tileUrl = getCartoTileTemplate(darkMode);
 
     tileLayerRef.current = L.tileLayer(tileUrl, {
       subdomains: 'abcd',
-      maxZoom: 19,
+      maxZoom: 20,
       attribution: '&copy; OpenStreetMap &copy; CARTO',
     }).addTo(map);
   }, [darkMode]);

@@ -7,6 +7,7 @@ import type {
   TrafficSegment,
   TrafficSignal,
 } from '../types/navigation';
+import { getOfflineTileUrl } from './mapTiles';
 
 const DB_NAME = 'rotalivre-offline-db';
 const DB_VERSION = 1;
@@ -177,7 +178,7 @@ export async function downloadTilesForBounds(
       for (let y = nw.y; y <= se.y; y++) {
         if (urls.length >= maxTiles) break;
         const sub = ['a', 'b', 'c', 'd'][(x + y) % 4];
-        urls.push(`https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`);
+        urls.push(getOfflineTileUrl(sub, z, x, y, false));
       }
       if (urls.length >= maxTiles) break;
     }

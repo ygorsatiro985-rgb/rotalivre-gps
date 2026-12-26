@@ -1,54 +1,44 @@
-# RotaLivre — Navegação GPS com Modo Offline e APK Android
+# RotaLivre — Navegação GPS com Copiloto IA por Voz e APK Android
 
-Aplicativo de navegação GPS em português (`pt-BR`) com rastreamento ao vivo, rotas em tempo real, todas as 5.571 cidades do Brasil, alertas reais de acidentes com Monitor IA offline, voz PT-BR e mapas offline via Cache API + IndexedDB.
+Aplicativo completo de navegação GPS em português (`pt-BR`) com rastreamento ao vivo, todas as 5.571 cidades do Brasil, semáforos, radares, lombadas, faixas de pedestre, pedágios, postos policiais, alertas reais de acidentes com Monitor IA offline, **conversa mãos livres por voz ao dirigir**, **ícone de veículo personalizável (carro, SUV/van, táxi/app e moto)** e mapas offline.
+
+## Recursos Principais
+- **Ícone de veículo real sem bug de rotação**: vetores vista superior sempre alinhados ao norte (0°), rotação suave pelo menor ângulo (sem girar 358° ao passar por 0°/360°) e trava de direção quando o veículo está parado.
+- **Copiloto IA mãos livres ao dirigir**: ao iniciar a rota, apresenta o trajeto por voz e ativa a conversa contínua em `pt-BR` (offline para alertas/comandos e Gemini online para perguntas abertas), pausando o microfone enquanto fala e mantendo a tela acesa.
+- **Mapa real com chave CARTO e modo offline**: tiles PNG claro/escuro com download local (Cache API + IndexedDB) e roteamento offline A* em regiões salvas.
+- **Sinalização real (OpenStreetMap)**: semáforos, radares com limite, lombadas, placas de PARE, pedágios, polícia/PRF e faixas de pedestre em qualquer cidade do Brasil.
 
 ## Como gerar o APK no GitHub (Automático)
 
-Este repositório já está completo e configurado com **Capacitor Android** e **GitHub Actions** (`.github/workflows/build-apk.yml`).
+Este repositório já está completo com **Capacitor Android** e **GitHub Actions** (`.github/workflows/build-apk.yml`), incluindo todas as permissões necessárias (`INTERNET`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `RECORD_AUDIO`, `WAKE_LOCK`).
 
-### Passo 1 — Enviar o projeto para o GitHub
-1. No AI Studio, clique no botão **GitHub** (ou em conectar repositório) para enviar todos os arquivos para o seu repositório no GitHub.
-2. Caso prefira enviar manualmente:
+### Passo 1 — Enviar para o GitHub
+1. No AI Studio, clique no botão **GitHub** para conectar e enviar todos os arquivos para seu repositório.
+2. Ou envie manualmente:
    ```bash
    git init
    git add .
-   git commit -m "Versao completa RotaLivre com suporte a APK"
+   git commit -m "RotaLivre completo com veiculo 3D topo, IA maos livres e APK"
    git branch -M main
    git remote add origin https://github.com/SEU-USUARIO/SEU-REPOSITORIO.git
    git push -u origin main
    ```
 
-### Passo 2 — (Opcional) Configurar variáveis no GitHub
-No seu repositório, acesse **Settings → Secrets and variables → Actions → Variables** e adicione:
-- `VITE_API_BASE_URL` — URL do seu servidor backend publicado (ex.: `https://seu-app.run.app`), para que o APK consulte rotas online, busca de ruas, notícias reais de acidentes e o servidor Express mesmo rodando instalado no celular.
-- `VITE_CARTO_API_KEY` — Opcional, caso queira substituir a chave pública do mapa CARTO em novos builds.
+### Passo 2 — Variáveis opcionais no GitHub
+Em **Settings → Secrets and variables → Actions → Variables**:
+- `VITE_API_BASE_URL` — URL do seu servidor backend publicado (ex.: `https://seu-app.run.app`), para rotas online, busca e varredura real de acidentes no APK.
+- `VITE_CARTO_API_KEY` — Opcional, para substituir a chave pública CARTO em novos builds.
 
-> Mesmo sem `VITE_API_BASE_URL`, o APK abre normalmente e mantém GPS ao vivo, mapas offline baixados, cálculo de rotas offline nas regiões salvas e Monitor IA de acidentes offline.
+> Mesmo sem `VITE_API_BASE_URL`, o APK abre normalmente e mantém GPS ao vivo, mapas offline salvos, rotas offline e Monitor IA offline.
 
-### Passo 3 — Baixar o APK pronto
+### Passo 3 — Baixar e instalar o APK
 1. No GitHub, abra a aba **Actions**.
-2. Selecione o workflow **Build RotaLivre Android APK** (ele roda automaticamente em todo `push` para `main`/`master` ou pode ser iniciado manualmente em **Run workflow**).
-3. Quando concluir com check verde, clique na execução e baixe o arquivo **`RotaLivre-Android-APK`** na seção **Artifacts**.
-4. Extraia o `.zip`, transfira `RotaLivre-debug.apk` para o celular Android e instale (permita instalação de fontes desconhecidas se solicitado).
+2. Execute ou abra o workflow **Build RotaLivre Android APK**.
+3. Baixe o artifact **`RotaLivre-Android-APK`**, extraia o `.zip` e instale `RotaLivre-debug.apk` no celular Android.
 
-## Como gerar o APK localmente (opcional)
-Requisitos: Node.js 22+, Java 21 e Android Studio/SDK.
+## Como gerar o APK localmente (Linux/macOS)
 ```bash
-npm install
-npm run build
-npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
-npx cap add android
-npx cap sync android
-npx cap open android
+chmod +x scripts/build-apk.sh
+./scripts/build-apk.sh
 ```
-No Android Studio, acesse **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-
-## Estrutura Principal
-- `src/App.tsx` — Fluxo principal de navegação, GPS ao vivo, rotas, favoritos, histórico e alertas.
-- `src/components/NavigationMap.tsx` — Mapa Leaflet com CARTO Voyager (claro) / Dark Matter (escuro), cone de direção, precisão do GPS e fallback vetorial offline.
-- `src/lib/mapTiles.ts` — Configuração central dos tiles PNG CARTO (online e download offline com a mesma URL).
-- `src/lib/offlineDb.ts` — Armazenamento IndexedDB + Cache API para regiões e tiles offline.
-- `src/lib/accidentAI.ts` — Monitor IA 100% offline para análise de risco e avisos de voz.
-- `server.ts` — Backend Express para rotas, geocodificação, IBGE e varredura real de acidentes.
-- `capacitor.config.ts` — Configuração do app Android (`br.com.rotalivre.gps`).
-- `.github/workflows/build-apk.yml` — Pipeline automático que compila e disponibiliza `RotaLivre-debug.apk`.
+Requisitos: Node.js 22+, Java 21 e Android SDK.

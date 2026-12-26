@@ -8,6 +8,8 @@ export type IncidentCategory =
 
 export type TrafficSeverity = 'leve' | 'moderado' | 'intenso' | 'parado';
 
+export type VehicleIconType = 'carro' | 'moto' | 'taxi' | 'suv';
+
 export type RouteSource = 'osrm-online' | 'offline-graph' | 'fallback-corridor';
 
 export type ManeuverType =
@@ -147,6 +149,18 @@ export interface TrafficSignal {
   source: string;
 }
 
+export type RoadFeatureType = 'lombada' | 'faixa' | 'pare' | 'pedagio' | 'policia';
+
+export interface RoadFeature {
+  id: string;
+  type: RoadFeatureType;
+  name: string;
+  lat: number;
+  lng: number;
+  maxSpeedKmh?: number | null;
+  source: string;
+}
+
 export interface RiskArea {
   id: string;
   name: string;
@@ -206,6 +220,7 @@ export interface OfflineRegionPack {
   pois: SearchPlace[];
   cameras: SpeedCamera[];
   signals: TrafficSignal[];
+  roadFeatures?: RoadFeature[];
   cities: CityBoundary[];
 }
 
@@ -213,6 +228,7 @@ export interface LayerVisibility {
   traffic: boolean;
   cameras: boolean;
   signals: boolean;
+  roadFeatures: boolean;
   incidents: boolean;
   riskAreas: boolean;
   cityBorders: boolean;

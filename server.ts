@@ -29,6 +29,8 @@ import type {
   ManeuverType,
   NearbyCategory,
   RoadEdge,
+  RoadFeature,
+  RoadFeatureType,
   RoadNode,
   RouteOption,
   RouteStep,
@@ -171,6 +173,68 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeoutM
   } finally {
     clearTimeout(timer);
   }
+}
+
+const OVERPASS_MIRRORS = [
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.openstreetmap.fr/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+];
+
+async function fetchOverpassJson<T = unknown>(query: string, timeoutMs = 9000): Promise<T | null> {
+  for (const url of OVERPASS_MIRRORS) {
+    try {
+      const resp = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'RotaLivreGPS/1.0',
+          },
+          body: `data=${encodeURIComponent(query)}`,
+        },
+        timeoutMs
+      );
+      if (resp.ok) {
+        return (await resp.json()) as T;
+      }
+    } catch {
+      // Try next mirror silently
+    }
+  }
+  return null;
+}
+
+function classifyRoadFeature(tags?: Record<string, string>): { type: RoadFeatureType; name: string } | null {
+  if (!tags) return null;
+  if (tags.barrier === 'toll_booth') {
+    return { type: 'pedagio', name: tags.name || 'Pedágio' };
+  }
+  if (tags.amenity === 'police') {
+    return { type: 'policia', name: tags.name || 'Posto Policial / PRF' };
+  }
+  if (tags.traffic_calming) {
+    const tc = tags.traffic_calming;
+    const label =
+      tc === 'bump'
+        ? 'Lombada'
+        : tc === 'hump'
+        ? 'Quebra-mola'
+        : tc === 'table'
+        ? 'Faixa elevada'
+        : tc === 'rumble_strip'
+        ? 'Sonorizador'
+        : 'Redutor de velocidade';
+    return { type: 'lombada', name: tags.name || label };
+  }
+  if (tags.highway === 'stop') {
+    return { type: 'pare', name: tags.name || 'Placa de PARE' };
+  }
+  if (tags.highway === 'crossing') {
+    return { type: 'faixa', name: tags.name || 'Faixa de pedestre' };
+  }
+  return null;
 }
 
 async function startServer() {
@@ -611,10 +675,7 @@ async function startServer() {
       referencia: 'parque',
     };
 
-    const overpassUrls = [
-      'https://overpass-api.de/api/interpreter',
-      'https://overpass.kumi.systems/api/interpreter',
-    ];
+    const overpassUrls = OVERPASS_MIRRORS;
     const overpassQuery = `[out:json][timeout:8];(${meta.query});out center 40;`;
 
     for (const overpassUrl of overpassUrls) {
@@ -750,55 +811,84 @@ async function startServer() {
     }
 
     try {
-      const clampedNorth = Math.min(north, south + 0.25);
-      const clampedEast = Math.min(east, west + 0.25);
-      const query = `[out:json][timeout:10];(node["highway"="speed_camera"](${south},${west},${clampedNorth},${clampedEast});node["highway"="traffic_signals"](${south},${west},${clampedNorth},${clampedEast}););out 150;`;
-      const upstream = await fetchWithTimeout(
-        'https://overpass-api.de/api/interpreter',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(query)}`,
-        },
-        9000
-      );
+      const clampedNorth = Math.min(north, south + 0.35);
+      const clampedEast = Math.min(east, west + 0.35);
+      const bbox = `${south},${west},${clampedNorth},${clampedEast}`;
+      // Query priority road safety points separately so crosswalks don't crowd out signals/cameras
+      const query = `[out:json][timeout:10];(node["highway"="speed_camera"](${bbox});node["highway"="traffic_signals"](${bbox});node["crossing"="traffic_signals"](${bbox});node["barrier"="toll_booth"](${bbox});node["amenity"="police"](${bbox});node["traffic_calming"](${bbox});node["highway"="stop"](${bbox}););out 280;node["highway"="crossing"](${bbox});out 120;`;
+      const json = await fetchOverpassJson<{
+        elements: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }>;
+      }>(query, 9500);
 
-      if (upstream.ok) {
-        const json = (await upstream.json()) as {
-          elements: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }>;
-        };
+      if (json && Array.isArray(json.elements)) {
         const cameras: SpeedCamera[] = [];
         const signals: TrafficSignal[] = [];
+        const roadFeatures: RoadFeature[] = [];
+        const seenIds = new Set<string>();
 
-        for (const el of json.elements || []) {
-          if (el.tags?.highway === 'speed_camera') {
-            const parsedLimit = parseMaxSpeed(el.tags.maxspeed);
+        for (const el of json.elements) {
+          const tags = el.tags;
+          if (!tags || el.lat === undefined || el.lon === undefined) continue;
+          if (tags.highway === 'speed_camera') {
+            const id = `osm-cam-${el.id}`;
+            if (seenIds.has(id)) continue;
+            seenIds.add(id);
+            const parsedLimit = parseMaxSpeed(tags.maxspeed);
             cameras.push({
-              id: `osm-cam-${el.id}`,
-              name: el.tags.name || 'Radar cadastrado (OSM)',
-              roadName: el.tags['addr:street'] || el.tags.ref || 'Via monitorada',
-              city: el.tags['addr:city'] || '',
+              id,
+              name: tags.name || 'Radar cadastrado (OSM)',
+              roadName: tags['addr:street'] || tags.ref || 'Via monitorada',
+              city: tags['addr:city'] || '',
               lat: el.lat,
               lng: el.lon,
               maxSpeedKmh: parsedLimit,
-              direction: el.tags.direction || 'Verifique sinalização',
-              cameraType: 'fixo',
+              direction: tags.direction || 'Verifique sinalização',
+              cameraType: tags['traffic_signals'] ? 'semaforico' : 'fixo',
               source: 'OpenStreetMap',
               reliableLimit: parsedLimit !== null,
             });
-          } else if (el.tags?.highway === 'traffic_signals') {
+          } else if (tags.highway === 'traffic_signals' || tags.crossing === 'traffic_signals') {
+            const id = `osm-sig-${el.id}`;
+            if (seenIds.has(id)) continue;
+            seenIds.add(id);
             signals.push({
-              id: `osm-sig-${el.id}`,
-              name: el.tags.name || 'Semáforo cadastrado',
-              city: el.tags['addr:city'] || '',
+              id,
+              name:
+                tags.name ||
+                (tags.crossing === 'traffic_signals'
+                  ? 'Semáforo de pedestre / cruzamento'
+                  : 'Semáforo cadastrado'),
+              city: tags['addr:city'] || '',
               lat: el.lat,
               lng: el.lon,
-              source: 'OpenStreetMap (highway=traffic_signals)',
+              source: 'OpenStreetMap',
             });
+          } else {
+            const feat = classifyRoadFeature(tags);
+            if (feat) {
+              const id = `osm-rf-${el.id}`;
+              if (seenIds.has(id)) continue;
+              seenIds.add(id);
+              roadFeatures.push({
+                id,
+                type: feat.type,
+                name: feat.name,
+                lat: el.lat,
+                lng: el.lon,
+                maxSpeedKmh: parseMaxSpeed(tags.maxspeed),
+                source: 'OpenStreetMap',
+              });
+            }
           }
         }
 
-        const payload = { cameras, signals, source: 'overpass-osm', updatedAt: new Date().toISOString() };
+        const payload = {
+          cameras,
+          signals,
+          roadFeatures,
+          source: 'overpass-osm',
+          updatedAt: new Date().toISOString(),
+        };
         osmCache.set(bboxKey, { ts: Date.now(), data: payload });
         res.json(payload);
         return;
@@ -816,6 +906,7 @@ async function startServer() {
     res.json({
       cameras: fallbackCameras,
       signals: fallbackSignals,
+      roadFeatures: [],
       source: 'local-cache',
       updatedAt: new Date().toISOString(),
     });
@@ -844,23 +935,8 @@ async function startServer() {
     const e = midLng + halfLng;
 
     try {
-      const query = `[out:json][timeout:14];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential)$"](${s},${w},${n},${e});node["highway"="speed_camera"](${s},${w},${n},${e});node["highway"="traffic_signals"](${s},${w},${n},${e});node["amenity"~"^(bar|fuel|pharmacy|restaurant|hospital)$"]["name"](${s},${w},${n},${e});node["shop"~"^(supermarket|convenience)$"]["name"](${s},${w},${n},${e});node["tourism"~"^(attraction|museum)$"]["name"](${s},${w},${n},${e}););out body geom 600;`;
-      const upstream = await fetchWithTimeout(
-        'https://overpass-api.de/api/interpreter',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(query)}`,
-        },
-        12000
-      );
-
-      if (!upstream.ok) {
-        res.status(502).json({ error: 'Servidor OpenStreetMap indisponível. Use um pacote regional pronto.' });
-        return;
-      }
-
-      const json = (await upstream.json()) as {
+      const query = `[out:json][timeout:14];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential)$"](${s},${w},${n},${e});node["highway"="speed_camera"](${s},${w},${n},${e});node["highway"="traffic_signals"](${s},${w},${n},${e});node["crossing"="traffic_signals"](${s},${w},${n},${e});node["traffic_calming"](${s},${w},${n},${e});node["highway"="stop"](${s},${w},${n},${e});node["barrier"="toll_booth"](${s},${w},${n},${e});node["amenity"="police"](${s},${w},${n},${e});node["amenity"~"^(bar|fuel|pharmacy|restaurant|hospital)$"]["name"](${s},${w},${n},${e});node["shop"~"^(supermarket|convenience)$"]["name"](${s},${w},${n},${e});node["tourism"~"^(attraction|museum)$"]["name"](${s},${w},${n},${e}););out body geom 650;`;
+      const json = await fetchOverpassJson<{
         elements: Array<{
           type: 'node' | 'way';
           id: number;
@@ -870,12 +946,18 @@ async function startServer() {
           geometry?: Array<{ lat: number; lon: number }>;
           tags?: Record<string, string>;
         }>;
-      };
+      }>(query, 13000);
+
+      if (!json || !Array.isArray(json.elements)) {
+        res.status(502).json({ error: 'Servidor OpenStreetMap indisponível. Use um pacote regional pronto.' });
+        return;
+      }
 
       const nodeMap = new Map<string, RoadNode>();
       const edges: RoadEdge[] = [];
       const cameras: SpeedCamera[] = [];
       const signals: TrafficSignal[] = [];
+      const roadFeatures: RoadFeature[] = [];
       const poiNames = new Set<string>();
       const pois: SearchPlace[] = [];
 
@@ -896,7 +978,7 @@ async function startServer() {
               source: 'OpenStreetMap',
               reliableLimit: limit !== null,
             });
-          } else if (el.tags?.highway === 'traffic_signals') {
+          } else if (el.tags?.highway === 'traffic_signals' || el.tags?.crossing === 'traffic_signals') {
             signals.push({
               id: `osm-sig-${el.id}`,
               name: el.tags.name || 'Semáforo cadastrado',
@@ -905,7 +987,21 @@ async function startServer() {
               lng: el.lon,
               source: 'OpenStreetMap',
             });
-          } else if (el.tags?.name && (el.tags.amenity || el.tags.shop || el.tags.tourism)) {
+          } else {
+            const feat = classifyRoadFeature(el.tags);
+            if (feat) {
+              roadFeatures.push({
+                id: `osm-rf-${el.id}`,
+                type: feat.type,
+                name: feat.name,
+                lat: el.lat,
+                lng: el.lon,
+                maxSpeedKmh: parseMaxSpeed(el.tags?.maxspeed),
+                source: 'OpenStreetMap',
+              });
+            }
+          }
+          if (el.tags?.name && (el.tags.amenity || el.tags.shop || el.tags.tourism)) {
             const cat = el.tags.amenity === 'bar'
               ? 'Bar / Pub'
               : el.tags.shop === 'supermarket' || el.tags.shop === 'convenience'
@@ -978,6 +1074,7 @@ async function startServer() {
         pois,
         cameras,
         signals,
+        roadFeatures,
         source: 'overpass-osm',
         downloadedAt: new Date().toISOString(),
       });
@@ -1467,6 +1564,7 @@ Campos: category ("acidente"|"interdicao"|"blitz"|"lentidao"|"objeto"), title, r
   app.post('/api/ai/ask', async (req, res) => {
     const question = String(req.body?.question ?? '').trim().slice(0, 400);
     const contextSummary = String(req.body?.contextSummary ?? '').trim().slice(0, 1800);
+    const voiceMode = Boolean(req.body?.voiceMode);
 
     if (!question) {
       res.status(400).json({ error: 'Envie uma pergunta para o copiloto.' });
@@ -1481,6 +1579,9 @@ Campos: category ("acidente"|"interdicao"|"blitz"|"lentidao"|"objeto"), title, r
     }
 
     const needsLiveSearch = /acidente|colis|interdi|bloqueio|alagamento|noticia|hoje|agora|transito em|rodovia/i.test(question);
+    const systemInstruction = voiceMode
+      ? 'Você é o Copiloto RotaLivre conversando por voz com um motorista que está dirigindo agora. Responda em português do Brasil natural, calmo e acolhedor, em NO MÁXIMO 2 frases curtas (até 35 palavras), sem markdown, sem asteriscos, sem listas, sem emojis e sem links, para que ele mantenha os olhos na pista. Nunca invente radares, acidentes ou limites não confirmados.'
+      : 'Você é o Copiloto RotaLivre, um assistente de navegação GPS em português do Brasil. Responda de forma curta, direta e segura para leitura rápida ao volante (máximo 4 linhas). Seja honesto sobre limitações: semáforos exibem apenas pontos cadastrados sem fase ao vivo; blitz mostra apenas avisos públicos confirmados (não rastreia viaturas policiais); áreas de risco são classificações históricas com fonte e data. Nunca invente radares, acidentes, incidentes ou limites não confirmados.';
 
     try {
       const interaction = await ai.interactions.create({
@@ -1489,8 +1590,7 @@ Campos: category ("acidente"|"interdicao"|"blitz"|"lentidao"|"objeto"), title, r
           ? `Contexto atual da navegação:\n${contextSummary}\n\nPergunta do motorista: ${question}`
           : question,
         ...(needsLiveSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-        system_instruction:
-          'Você é o Copiloto RotaLivre, um assistente de navegação GPS em português do Brasil. Responda de forma curta, direta e segura para leitura rápida ao volante (máximo 4 linhas). Seja honesto sobre limitações: semáforos exibem apenas pontos cadastrados sem fase ao vivo; blitz mostra apenas avisos públicos confirmados (não rastreia viaturas policiais); áreas de risco são classificações históricas com fonte e data. Nunca invente radares, acidentes, incidentes ou limites não confirmados.',
+        system_instruction: systemInstruction,
         generation_config: {
           thinking_level: 'low',
         },

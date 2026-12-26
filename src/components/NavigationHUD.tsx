@@ -61,8 +61,10 @@ interface NavigationHUDProps {
   voiceConvState?: VoiceConversationState;
   voiceConvEnabled?: boolean;
   voiceConvSupported?: boolean;
+  isAiSpeaking?: boolean;
   heardTranscript?: string;
   onToggleVoiceConversation?: () => void;
+  onStopSpeaking?: () => void;
   onToggleVoice: () => void;
   onToggleCopilot: () => void;
   onTogglePause: () => void;
@@ -117,8 +119,10 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
   voiceConvState = 'idle',
   voiceConvEnabled = false,
   voiceConvSupported = false,
+  isAiSpeaking = false,
   heardTranscript = '',
   onToggleVoiceConversation,
+  onStopSpeaking,
   onToggleVoice,
   onToggleCopilot,
   onTogglePause,
@@ -171,44 +175,58 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
             </div>
           </div>
 
-          {/* HANDS-FREE VOICE CONVERSATION STATUS STRIP */}
-          {(voiceConvEnabled || voiceConvState === 'denied') && (
-            <button
-              type="button"
-              onClick={onToggleVoiceConversation}
-              className={`w-full rounded-xl px-3.5 py-2 shadow-lg flex items-center gap-2.5 text-xs font-medium backdrop-blur-md text-left transition-colors ${
-                voiceConvState === 'denied'
-                  ? 'bg-red-700/95 text-white'
-                  : voiceConvState === 'speaking'
-                  ? 'bg-blue-700/95 text-white'
-                  : voiceConvState === 'thinking'
-                  ? 'bg-amber-600/95 text-white'
-                  : 'bg-emerald-700/95 text-white'
-              }`}
-            >
-              <span className="relative flex h-3 w-3 shrink-0">
-                {voiceConvState === 'listening' && (
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
+          {/* HANDS-FREE VOICE CONVERSATION & ONE-TAP STOP SPEAKING STRIP */}
+          {(voiceConvEnabled || isAiSpeaking || voiceConvState === 'denied') && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={isAiSpeaking && onStopSpeaking ? onStopSpeaking : onToggleVoiceConversation}
+                className={`flex-1 min-h-[48px] rounded-xl px-3.5 py-2 shadow-lg flex items-center gap-2.5 text-xs font-semibold backdrop-blur-md text-left transition-colors ${
+                  voiceConvState === 'denied'
+                    ? 'bg-red-700/95 text-white'
+                    : isAiSpeaking || voiceConvState === 'speaking'
+                    ? 'bg-blue-700/95 text-white ring-2 ring-white/40'
+                    : voiceConvState === 'thinking'
+                    ? 'bg-amber-600/95 text-white'
+                    : 'bg-emerald-700/95 text-white'
+                }`}
+              >
+                <span className="relative flex h-3 w-3 shrink-0">
+                  {voiceConvState === 'listening' && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
+                  )}
+                  <span className="relative inline-flex rounded-full h-3 w-3 bg-white" />
+                </span>
+                <span className="truncate flex-1">
+                  {voiceConvState === 'denied'
+                    ? 'Microfone bloqueado — toque para liberar'
+                    : isAiSpeaking || voiceConvState === 'speaking'
+                    ? 'IA falando — diga "para" para interromper sem tocar'
+                    : voiceConvState === 'thinking'
+                    ? heardTranscript
+                      ? `Entendi: "${heardTranscript}"...`
+                      : 'Preparando resposta por voz...'
+                    : heardTranscript
+                    ? `Ouvi: "${heardTranscript}"`
+                    : 'Sem toque ativo — pode falar a qualquer momento'}
+                </span>
+                {voiceConvState !== 'denied' && (
+                  <Mic className="w-4 h-4 shrink-0 opacity-90" />
                 )}
-                <span className="relative inline-flex rounded-full h-3 w-3 bg-white" />
-              </span>
-              <span className="truncate flex-1">
-                {voiceConvState === 'denied'
-                  ? 'Microfone bloqueado — toque para liberar e conversar dirigindo'
-                  : voiceConvState === 'speaking'
-                  ? 'Copiloto falando... mantenha os olhos na pista'
-                  : voiceConvState === 'thinking'
-                  ? heardTranscript
-                    ? `Entendi: "${heardTranscript}" — respondendo...`
-                    : 'Preparando resposta por voz...'
-                  : heardTranscript
-                  ? `Ouvi: "${heardTranscript}"`
-                  : 'Mãos livres ativo — pode falar comigo a qualquer momento'}
-              </span>
-              {voiceConvState !== 'denied' && (
-                <Mic className="w-4 h-4 shrink-0 opacity-90" />
+              </button>
+
+              {isAiSpeaking && onStopSpeaking && (
+                <button
+                  type="button"
+                  onClick={onStopSpeaking}
+                  className="min-h-[48px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-lg flex items-center gap-1.5 shrink-0 transition-colors"
+                  aria-label="Parar de falar agora"
+                >
+                  <VolumeX className="w-4 h-4" />
+                  <span>Parar</span>
+                </button>
               )}
-            </button>
+            </div>
           )}
 
           {/* CITY TRANSITION BANNER */}
@@ -334,45 +352,63 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
               </div>
             </div>
 
-            <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end">
+              {isAiSpeaking && onStopSpeaking && (
+                <button
+                  type="button"
+                  onClick={onStopSpeaking}
+                  className="min-h-[54px] px-4 rounded-2xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm shadow-xl ring-2 ring-red-300 flex items-center gap-2 transition-colors whitespace-nowrap"
+                  aria-label="Fazer a IA parar de falar"
+                  title="Parar a fala da IA imediatamente"
+                >
+                  <VolumeX className="w-5 h-5" />
+                  <span>Parar fala</span>
+                </button>
+              )}
               {voiceConvSupported && onToggleVoiceConversation && (
                 <button
                   type="button"
                   onClick={onToggleVoiceConversation}
-                  className={`min-h-[48px] px-3.5 rounded-2xl font-semibold text-xs shadow-lg flex items-center gap-1.5 transition-all whitespace-nowrap ${
+                  className={`min-h-[54px] px-4 rounded-2xl font-bold text-sm shadow-xl flex items-center gap-2 transition-all whitespace-nowrap ${
                     voiceConvEnabled
-                      ? voiceConvState === 'speaking'
+                      ? isAiSpeaking || voiceConvState === 'speaking'
                         ? 'bg-blue-600 text-white ring-2 ring-blue-300'
                         : 'bg-emerald-600 text-white ring-2 ring-emerald-300 animate-pulse'
                       : voiceConvState === 'denied'
                       ? 'bg-red-600 hover:bg-red-700 text-white'
-                      : 'bg-slate-900/95 hover:bg-slate-800 text-white border border-white/20'
+                      : 'bg-slate-900/95 hover:bg-slate-800 text-white border border-white/25'
                   }`}
-                  aria-label={voiceConvEnabled ? 'Pausar conversa por voz' : 'Conversar com a IA por voz'}
+                  aria-label={voiceConvEnabled ? 'Pausar conversa por voz' : 'Falar com a IA por voz'}
                   title={voiceConvEnabled ? 'Pausar escuta mãos livres' : 'Conversar sem olhar para o celular'}
                 >
-                  {voiceConvEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                  <span>{voiceConvEnabled ? (voiceConvState === 'speaking' ? 'Falando' : 'Ouvindo') : 'Falar'}</span>
+                  {voiceConvEnabled ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+                  <span>
+                    {voiceConvEnabled
+                      ? isAiSpeaking || voiceConvState === 'speaking'
+                        ? 'Interromper'
+                        : 'Ouvindo'
+                      : 'Falar'}
+                  </span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={onToggleCopilot}
-                className={`min-h-[48px] px-3 rounded-2xl font-semibold text-xs shadow-lg flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                className={`min-h-[50px] px-3 rounded-2xl font-semibold text-xs shadow-lg flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                   copilotActive
                     ? 'bg-slate-900/95 dark:bg-slate-800 text-white border border-white/15 hover:bg-slate-800'
                     : 'bg-emerald-600 hover:bg-emerald-700 text-white'
                 }`}
                 title={copilotActive ? 'Parar ajuda automática do Copiloto IA' : 'Iniciar ajuda automática do Copiloto IA'}
               >
-                {copilotActive ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {copilotActive ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
                 <span className="hidden sm:inline">{copilotActive ? 'Parar IA' : 'Iniciar IA'}</span>
               </button>
               {onQuickAISummary && (
                 <button
                   type="button"
                   onClick={onQuickAISummary}
-                  className="min-h-[48px] px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm shadow-lg flex items-center gap-1.5 transition-colors"
+                  className="min-h-[50px] px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm shadow-lg flex items-center gap-1.5 transition-colors"
                   title="Resumo imediato por voz (Copiloto IA offline)"
                 >
                   <Bot className="w-4 h-4" />
@@ -382,7 +418,7 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
               <button
                 type="button"
                 onClick={onOpenReport}
-                className="min-h-[48px] px-3.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm shadow-lg flex items-center gap-1.5 transition-colors"
+                className="min-h-[50px] px-3.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-sm shadow-lg flex items-center gap-1.5 transition-colors"
               >
                 <AlertTriangle className="w-4 h-4" />
                 <span className="whitespace-nowrap">Relatar</span>

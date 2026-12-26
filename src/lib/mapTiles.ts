@@ -1,29 +1,63 @@
 /**
- * CARTO basemap configuration for RotaLivre.
+ * Map tile configuration for RotaLivre.
  *
- * Uses the user-provided scoped public CARTO basemap key for raster PNG tiles
- * so Leaflet live rendering and Cache API offline downloads share identical URLs.
- * Override at build time via VITE_CARTO_API_KEY if desired.
+ * - 'detalhado' (default): OpenStreetMap Standard raster PNG tiles — rich street names,
+ *   avenues, neighborhoods, cities, beaches, canals, lagoons and parks across all of Brazil.
+ * - 'voyager': Authenticated CARTO Voyager PNG tiles using the user's scoped public key.
+ * - 'noturno': Authenticated CARTO Dark Matter PNG tiles for night driving.
  */
+export type MapStyleId = 'detalhado' | 'voyager' | 'noturno';
+
 const DEFAULT_PUBLIC_CARTO_KEY = 'cb1_5v52_1_8fc2a113a00102fb88a8d318';
 
 export const CARTO_API_KEY: string =
   (import.meta.env.VITE_CARTO_API_KEY as string | undefined)?.trim() ||
   DEFAULT_PUBLIC_CARTO_KEY;
 
-/**
- * Reference to the CARTO GL vector style JSON provided by the user.
- * RotaLivre uses the matching raster PNG tiles below so offline tile caching works in Leaflet.
- */
 export const CARTO_VOYAGER_STYLE_URL = `https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json?key=${encodeURIComponent(
   CARTO_API_KEY
 )}`;
 
+export interface TileLayerConfig {
+  url: string;
+  subdomains: string;
+  maxZoom: number;
+  attribution: string;
+  className?: string;
+}
+
+export function getMapTileConfig(style: MapStyleId, darkMode: boolean): TileLayerConfig {
+  if (darkMode || style === 'noturno') {
+    return {
+      url: `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png?key=${encodeURIComponent(
+        CARTO_API_KEY
+      )}`,
+      subdomains: 'abcd',
+      maxZoom: 20,
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    };
+  }
+  if (style === 'voyager') {
+    return {
+      url: `https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=${encodeURIComponent(
+        CARTO_API_KEY
+      )}`,
+      subdomains: 'abcd',
+      maxZoom: 20,
+      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    };
+  }
+  // 'detalhado' — crisp navigation-grade street, neighborhood, city, beach & park detail
+  return {
+    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+    subdomains: 'abc',
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap',
+  };
+}
+
 export function getCartoTileTemplate(darkMode: boolean): string {
-  const stylePath = darkMode ? 'dark_all' : 'rastertiles/voyager';
-  return `https://{s}.basemaps.cartocdn.com/${stylePath}/{z}/{x}/{y}.png?key=${encodeURIComponent(
-    CARTO_API_KEY
-  )}`;
+  return getMapTileConfig(darkMode ? 'noturno' : 'voyager', darkMode).url;
 }
 
 export function getOfflineTileUrl(
@@ -31,10 +65,19 @@ export function getOfflineTileUrl(
   z: number,
   x: number,
   y: number,
-  darkMode = false
+  darkMode = false,
+  style: MapStyleId = 'detalhado'
 ): string {
-  const stylePath = darkMode ? 'dark_all' : 'rastertiles/voyager';
-  return `https://${subdomain}.basemaps.cartocdn.com/${stylePath}/${z}/${x}/${y}.png?key=${encodeURIComponent(
-    CARTO_API_KEY
-  )}`;
+  if (darkMode || style === 'noturno') {
+    return `https://${subdomain}.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png?key=${encodeURIComponent(
+      CARTO_API_KEY
+    )}`;
+  }
+  if (style === 'voyager') {
+    return `https://${subdomain}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png?key=${encodeURIComponent(
+      CARTO_API_KEY
+    )}`;
+  }
+  const osmSub = ['a', 'b', 'c'][(x + y) % 3];
+  return `https://${osmSub}.tile.openstreetmap.org/${z}/${x}/${y}.png`;
 }

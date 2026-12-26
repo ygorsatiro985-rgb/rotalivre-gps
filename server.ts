@@ -27,6 +27,7 @@ import type {
   IncidentCategory,
   IncidentReport,
   ManeuverType,
+  MapLabelItem,
   NearbyCategory,
   RoadEdge,
   RoadFeature,
@@ -212,7 +213,25 @@ function classifyRoadFeature(tags?: Record<string, string>): { type: RoadFeature
     return { type: 'pedagio', name: tags.name || 'Pedágio' };
   }
   if (tags.amenity === 'police') {
-    return { type: 'policia', name: tags.name || 'Posto Policial / PRF' };
+    const label = tags.operator || tags.name || 'Posto Policial / PRF';
+    return { type: 'policia', name: label };
+  }
+  if (
+    tags.amenity === 'weighbridge' ||
+    tags.highway === 'checkpoint' ||
+    tags.barrier === 'checkpoint' ||
+    tags.barrier === 'border_control' ||
+    tags.enforcement ||
+    tags['monitoring:traffic']
+  ) {
+    const label =
+      tags.name ||
+      (tags.amenity === 'weighbridge'
+        ? 'Balança / Fiscalização'
+        : tags.barrier === 'border_control'
+        ? 'Posto de Controle'
+        : 'Ponto de Fiscalização');
+    return { type: 'fiscalizacao', name: label };
   }
   if (tags.traffic_calming) {
     const tc = tags.traffic_calming;
@@ -814,10 +833,16 @@ async function startServer() {
       const clampedNorth = Math.min(north, south + 0.35);
       const clampedEast = Math.min(east, west + 0.35);
       const bbox = `${south},${west},${clampedNorth},${clampedEast}`;
-      // Query priority road safety points separately so crosswalks don't crowd out signals/cameras
-      const query = `[out:json][timeout:10];(node["highway"="speed_camera"](${bbox});node["highway"="traffic_signals"](${bbox});node["crossing"="traffic_signals"](${bbox});node["barrier"="toll_booth"](${bbox});node["amenity"="police"](${bbox});node["traffic_calming"](${bbox});node["highway"="stop"](${bbox}););out 280;node["highway"="crossing"](${bbox});out 120;`;
+      // Query priority road safety points (including police buildings via `center` and enforcement checkpoints)
+      const query = `[out:json][timeout:10];(node["highway"="speed_camera"](${bbox});node["highway"="traffic_signals"](${bbox});node["crossing"="traffic_signals"](${bbox});node["barrier"="toll_booth"](${bbox});node["amenity"="police"](${bbox});way["amenity"="police"](${bbox});node["amenity"="weighbridge"](${bbox});node["highway"="checkpoint"](${bbox});node["barrier"="checkpoint"](${bbox});node["enforcement"](${bbox});node["traffic_calming"](${bbox});node["highway"="stop"](${bbox}););out center 320;node["highway"="crossing"](${bbox});out 120;`;
       const json = await fetchOverpassJson<{
-        elements: Array<{ id: number; lat: number; lon: number; tags?: Record<string, string> }>;
+        elements: Array<{
+          id: number;
+          lat?: number;
+          lon?: number;
+          center?: { lat: number; lon: number };
+          tags?: Record<string, string>;
+        }>;
       }>(query, 9500);
 
       if (json && Array.isArray(json.elements)) {
@@ -828,7 +853,9 @@ async function startServer() {
 
         for (const el of json.elements) {
           const tags = el.tags;
-          if (!tags || el.lat === undefined || el.lon === undefined) continue;
+          const lat = el.lat ?? el.center?.lat;
+          const lon = el.lon ?? el.center?.lon;
+          if (!tags || lat === undefined || lon === undefined) continue;
           if (tags.highway === 'speed_camera') {
             const id = `osm-cam-${el.id}`;
             if (seenIds.has(id)) continue;
@@ -839,8 +866,8 @@ async function startServer() {
               name: tags.name || 'Radar cadastrado (OSM)',
               roadName: tags['addr:street'] || tags.ref || 'Via monitorada',
               city: tags['addr:city'] || '',
-              lat: el.lat,
-              lng: el.lon,
+              lat,
+              lng: lon,
               maxSpeedKmh: parsedLimit,
               direction: tags.direction || 'Verifique sinalização',
               cameraType: tags['traffic_signals'] ? 'semaforico' : 'fixo',
@@ -859,8 +886,8 @@ async function startServer() {
                   ? 'Semáforo de pedestre / cruzamento'
                   : 'Semáforo cadastrado'),
               city: tags['addr:city'] || '',
-              lat: el.lat,
-              lng: el.lon,
+              lat,
+              lng: lon,
               source: 'OpenStreetMap',
             });
           } else {
@@ -873,8 +900,8 @@ async function startServer() {
                 id,
                 type: feat.type,
                 name: feat.name,
-                lat: el.lat,
-                lng: el.lon,
+                lat,
+                lng: lon,
                 maxSpeedKmh: parseMaxSpeed(tags.maxspeed),
                 source: 'OpenStreetMap',
               });
@@ -912,6 +939,102 @@ async function startServer() {
     });
   });
 
+  // Real OpenStreetMap cities, neighborhoods & highway shields (e.g., RJ-140, BR-101)
+  app.get('/api/osm/labels', async (req, res) => {
+    const south = Number(req.query.south);
+    const west = Number(req.query.west);
+    const north = Number(req.query.north);
+    const east = Number(req.query.east);
+
+    if (![south, west, north, east].every(Number.isFinite)) {
+      res.status(400).json({ error: 'Limites inválidos.' });
+      return;
+    }
+
+    const bboxKey = `lbl:${south.toFixed(2)},${west.toFixed(2)},${north.toFixed(2)},${east.toFixed(2)}`;
+    const cached = osmCache.get(bboxKey);
+    if (cached && Date.now() - cached.ts < OSM_CACHE_TTL_MS * 2) {
+      res.json(cached.data);
+      return;
+    }
+
+    try {
+      const clampedNorth = Math.min(north, south + 0.45);
+      const clampedEast = Math.min(east, west + 0.45);
+      const bbox = `${south},${west},${clampedNorth},${clampedEast}`;
+      const query = `[out:json][timeout:10];(node["place"~"^(city|town|village|suburb|neighbourhood|quarter)$"]["name"](${bbox});way["highway"~"^(motorway|trunk|primary)$"]["ref"](${bbox}););out center 140;`;
+      const json = await fetchOverpassJson<{
+        elements: Array<{
+          type: 'node' | 'way';
+          id: number;
+          lat?: number;
+          lon?: number;
+          center?: { lat: number; lon: number };
+          tags?: Record<string, string>;
+        }>;
+      }>(query, 9000);
+
+      if (json && Array.isArray(json.elements)) {
+        const labels: MapLabelItem[] = [];
+        const seenNames = new Set<string>();
+        const highwayRefs: Array<{ ref: string; lat: number; lng: number }> = [];
+
+        for (const el of json.elements) {
+          const lat = el.lat ?? el.center?.lat;
+          const lng = el.lon ?? el.center?.lon;
+          const tags = el.tags;
+          if (lat === undefined || lng === undefined || !tags) continue;
+
+          if (tags.place && tags.name) {
+            const norm = tags.name.trim().toLowerCase();
+            if (seenNames.has(norm)) continue;
+            seenNames.add(norm);
+            const kind: MapLabelItem['kind'] =
+              tags.place === 'city'
+                ? 'city'
+                : tags.place === 'town' || tags.place === 'village'
+                ? 'town'
+                : 'suburb';
+            labels.push({
+              id: `osm-lbl-${el.id}`,
+              kind,
+              text: tags.name.trim(),
+              lat,
+              lng,
+            });
+          } else if (tags.highway && tags.ref) {
+            const firstRef = tags.ref.split(';')[0].trim().toUpperCase();
+            const match = firstRef.match(/^([A-Z]{2})[-\s]?(\d{2,4})$/);
+            if (!match) continue;
+            const tooClose = highwayRefs.some(
+              (h) => h.ref === `${match[1]}-${match[2]}` && haversineM(h.lat, h.lng, lat, lng) < 2200
+            );
+            if (tooClose) continue;
+            highwayRefs.push({ ref: `${match[1]}-${match[2]}`, lat, lng });
+            labels.push({
+              id: `osm-hw-${el.id}`,
+              kind: 'highway',
+              text: `${match[1]}-${match[2]}`,
+              statePrefix: match[1],
+              roadNumber: match[2],
+              lat,
+              lng,
+            });
+          }
+        }
+
+        const payload = { labels, source: 'overpass-osm', updatedAt: new Date().toISOString() };
+        osmCache.set(bboxKey, { ts: Date.now(), data: payload });
+        res.json(payload);
+        return;
+      }
+    } catch {
+      // Return empty gracefully
+    }
+
+    res.json({ labels: [], source: 'local-cache', updatedAt: new Date().toISOString() });
+  });
+
   // Download a compact REAL OSM road graph for offline A* routing inside visible bbox
   app.get('/api/osm/region-pack', async (req, res) => {
     const south = Number(req.query.south);
@@ -935,7 +1058,7 @@ async function startServer() {
     const e = midLng + halfLng;
 
     try {
-      const query = `[out:json][timeout:14];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential)$"](${s},${w},${n},${e});node["highway"="speed_camera"](${s},${w},${n},${e});node["highway"="traffic_signals"](${s},${w},${n},${e});node["crossing"="traffic_signals"](${s},${w},${n},${e});node["traffic_calming"](${s},${w},${n},${e});node["highway"="stop"](${s},${w},${n},${e});node["barrier"="toll_booth"](${s},${w},${n},${e});node["amenity"="police"](${s},${w},${n},${e});node["amenity"~"^(bar|fuel|pharmacy|restaurant|hospital)$"]["name"](${s},${w},${n},${e});node["shop"~"^(supermarket|convenience)$"]["name"](${s},${w},${n},${e});node["tourism"~"^(attraction|museum)$"]["name"](${s},${w},${n},${e}););out body geom 650;`;
+      const query = `[out:json][timeout:14];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential)$"](${s},${w},${n},${e});node["highway"="speed_camera"](${s},${w},${n},${e});node["highway"="traffic_signals"](${s},${w},${n},${e});node["crossing"="traffic_signals"](${s},${w},${n},${e});node["traffic_calming"](${s},${w},${n},${e});node["highway"="stop"](${s},${w},${n},${e});node["barrier"="toll_booth"](${s},${w},${n},${e});node["amenity"="police"](${s},${w},${n},${e});node["amenity"="weighbridge"](${s},${w},${n},${e});node["highway"="checkpoint"](${s},${w},${n},${e});node["barrier"="checkpoint"](${s},${w},${n},${e});node["enforcement"](${s},${w},${n},${e});node["amenity"~"^(bar|fuel|pharmacy|restaurant|hospital)$"]["name"](${s},${w},${n},${e});node["shop"~"^(supermarket|convenience)$"]["name"](${s},${w},${n},${e});node["tourism"~"^(attraction|museum)$"]["name"](${s},${w},${n},${e}););out body geom 650;`;
       const json = await fetchOverpassJson<{
         elements: Array<{
           type: 'node' | 'way';

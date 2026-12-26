@@ -63,6 +63,25 @@
 .rotalivre-marker {
   background: transparent;
   border: none;
+  contain: layout style;
+}
+
+.rotalivre-map-label {
+  white-space: nowrap;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.92), 0 -1px 2px rgba(255, 255, 255, 0.92);
+}
+
+.dark .rotalivre-map-label {
+  text-shadow: 0 1px 2px rgba(15, 23, 42, 0.95), 0 -1px 2px rgba(15, 23, 42, 0.95);
+}
+
+/* Promote panning surface to GPU compositor layer */
+.leaflet-container .leaflet-pane {
+  will-change: transform;
 }
 
 /* Custom scrollbar for clean drawers */
@@ -112,6 +131,9 @@
 @media (prefers-reduced-motion: reduce) {
   .driver-arrow-inner {
     transition: none;
+  }
+  .rotalivre-vehicle-rotator {
+    transition: none !important;
   }
 }
 

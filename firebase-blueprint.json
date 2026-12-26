@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado do motorista autenticado e suas preferências de veículo e combustível.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do Firebase Auth (igual ao ID do documento)."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Nome de exibição do motorista."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "E-mail verificado (PII — acesso restrito ao dono)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "URL opcional da foto de perfil."
+        },
+        "vehicleType": {
+          "type": "string",
+          "enum": ["carro", "moto", "taxi", "suv"],
+          "description": "Ícone de veículo selecionado no mapa."
+        },
+        "kmPerLiter": {
+          "type": "number",
+          "description": "Consumo médio configurado em km/L."
+        },
+        "pricePerLiter": {
+          "type": "number",
+          "description": "Preço médio do combustível em R$/L."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Carimbo de servidor na criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Carimbo de servidor na última atualização."
+        }
+      },
+      "required": ["uid", "displayName", "email", "vehicleType", "kmPerLiter", "pricePerLiter", "createdAt", "updatedAt"]
+    },
+    "FavoritePlace": {
+      "title": "FavoritePlace",
+      "description": "Endereço salvo do motorista (Casa ou Trabalho).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slot": {
+          "type": "string",
+          "enum": ["casa", "trabalho"]
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lng": {
+          "type": "number"
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "slot", "name", "subtitle", "lat", "lng", "updatedAt"]
+    },
+    "TripRecord": {
+      "title": "TripRecord",
+      "description": "Registro histórico de viagem finalizada pelo motorista.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "originLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "destinationLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "distanceM": {
+          "type": "number"
+        },
+        "durationS": {
+          "type": "number"
+        },
+        "estimatedFuelCostBrl": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["osrm-online", "offline-graph"]
+        },
+        "finishedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "originLabel", "destinationLabel", "distanceM", "durationS", "estimatedFuelCostBrl", "source", "finishedAt", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Perfil privado do motorista (PII isolada ao próprio UID)."
+    },
+    "/users/{userId}/favorites/{slotId}": {
+      "schema": { "$ref": "FavoritePlace" },
+      "description": "Favoritos do motorista (apenas documentos 'casa' ou 'trabalho')."
+    },
+    "/users/{userId}/trips/{tripId}": {
+      "schema": { "$ref": "TripRecord" },
+      "description": "Histórico de viagens sincronizado na conta do motorista."
+    }
+  }
+}

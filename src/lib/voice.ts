@@ -7,6 +7,8 @@ class VoiceNavigator {
   private speaking = false;
   private listeners = new Set<SpeechStateListener>();
   private fallbackTimer: number | null = null;
+  private keepAliveTimer: number | null = null;
+  private currentText = '';
 
   setConfig(enabled: boolean, rate = 1.02) {
     this.enabled = enabled;
@@ -18,6 +20,10 @@ class VoiceNavigator {
 
   isSpeaking(): boolean {
     return this.speaking;
+  }
+
+  getCurrentText(): string {
+    return this.currentText;
   }
 
   subscribeSpeaking(listener: SpeechStateListener): () => void {
@@ -39,10 +45,14 @@ class VoiceNavigator {
     }
   }
 
-  private clearFallbackTimer() {
+  private clearTimers() {
     if (this.fallbackTimer !== null) {
       window.clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
+    }
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
     }
   }
 
@@ -100,7 +110,7 @@ class VoiceNavigator {
 
     try {
       if (priority) {
-        this.clearFallbackTimer();
+        this.clearTimers();
         window.speechSynthesis.cancel();
       }
       const utterance = new SpeechSynthesisUtterance(spokenText);
@@ -116,7 +126,8 @@ class VoiceNavigator {
       const finish = () => {
         if (finished) return;
         finished = true;
-        this.clearFallbackTimer();
+        this.currentText = '';
+        this.clearTimers();
         this.setSpeaking(false);
         onEnd?.();
       };
@@ -128,14 +139,28 @@ class VoiceNavigator {
       utterance.onerror = finish;
 
       // Safety fallback in case a mobile WebView drops utterance.onend
-      const estMs = Math.max(2500, Math.min(24000, spokenText.length * 90 + 2500));
-      this.clearFallbackTimer();
+      const estMs = Math.max(2500, Math.min(28000, spokenText.length * 95 + 2800));
+      this.clearTimers();
+      this.keepAliveTimer = window.setInterval(() => {
+        try {
+          if (typeof window !== 'undefined' && window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch {
+          // Ignore
+        }
+      }, 9000);
       this.fallbackTimer = window.setTimeout(finish, estMs);
 
+      this.currentText = spokenText
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
       this.setSpeaking(true);
       window.speechSynthesis.speak(utterance);
       return true;
     } catch {
+      this.clearTimers();
       this.setSpeaking(false);
       onEnd?.();
       return false;
@@ -156,7 +181,8 @@ class VoiceNavigator {
   }
 
   stop() {
-    this.clearFallbackTimer();
+    this.currentText = '';
+    this.clearTimers();
     this.setSpeaking(false);
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {

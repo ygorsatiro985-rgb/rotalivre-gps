@@ -1,0 +1,234 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net — deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable hardened helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalPhotoUrl(data) {
+      return !('photoURL' in data) || (
+        data.photoURL is string &&
+        data.photoURL.size() <= 400 &&
+        (data.photoURL == '' || data.photoURL.matches('^https://.*'))
+      );
+    }
+
+    function isValidOptionalCity(data) {
+      return !('city' in data) || (data.city is string && data.city.size() <= 100);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'vehicleType',
+          'kmPerLiter',
+          'pricePerLiter',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'vehicleType',
+          'kmPerLiter',
+          'pricePerLiter',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidOptionalPhotoUrl(data)
+        && data.vehicleType is string && data.vehicleType in ['carro', 'moto', 'taxi', 'suv']
+        && data.kmPerLiter is number && data.kmPerLiter >= 1 && data.kmPerLiter <= 60
+        && data.pricePerLiter is number && data.pricePerLiter >= 0.5 && data.pricePerLiter <= 25
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFavoritePlace(data, userId, slotId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'slot',
+          'name',
+          'subtitle',
+          'lat',
+          'lng',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'slot',
+          'name',
+          'subtitle',
+          'lat',
+          'lng',
+          'city',
+          'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.slot is string && data.slot == slotId && data.slot in ['casa', 'trabalho']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.subtitle is string && data.subtitle.size() <= 200
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && isValidOptionalCity(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTripRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'originLabel',
+          'destinationLabel',
+          'distanceM',
+          'durationS',
+          'estimatedFuelCostBrl',
+          'source',
+          'finishedAt',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'originLabel',
+          'destinationLabel',
+          'distanceM',
+          'durationS',
+          'estimatedFuelCostBrl',
+          'source',
+          'finishedAt',
+          'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.originLabel is string && data.originLabel.size() <= 160
+        && data.destinationLabel is string && data.destinationLabel.size() >= 1 && data.destinationLabel.size() <= 160
+        && data.distanceM is number && data.distanceM >= 0 && data.distanceM <= 10000000
+        && data.durationS is number && data.durationS >= 0 && data.durationS <= 604800
+        && data.estimatedFuelCostBrl is number && data.estimatedFuelCostBrl >= 0 && data.estimatedFuelCostBrl <= 100000
+        && data.source is string && data.source in ['osrm-online', 'offline-graph']
+        && data.finishedAt is string && data.finishedAt.size() >= 10 && data.finishedAt.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    // --- Driver private profile (PII strictly owner-only) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'vehicleType',
+          'kmPerLiter',
+          'pricePerLiter',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+
+      // --- Driver favorites: Casa & Trabalho ---
+      match /favorites/{slotId} {
+        allow get: if isOwner(userId) && slotId in ['casa', 'trabalho'];
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isOwner(userId)
+          && slotId in ['casa', 'trabalho']
+          && isValidFavoritePlace(incoming(), userId, slotId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isOwner(userId)
+          && slotId in ['casa', 'trabalho']
+          && isValidFavoritePlace(incoming(), userId, slotId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().slot == existing().slot
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'subtitle',
+            'lat',
+            'lng',
+            'city',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isOwner(userId)
+          && slotId in ['casa', 'trabalho'];
+      }
+
+      // --- Driver trip history (bounded subcollection) ---
+      match /trips/{tripId} {
+        allow get: if isValidId(tripId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(tripId)
+          && isOwner(userId)
+          && isValidTripRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(tripId)
+          && isOwner(userId);
+      }
+    }
+  }
+}

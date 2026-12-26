@@ -26,6 +26,8 @@ interface OfflinePanelProps {
   downloadingRegionId: string | null;
   downloadProgress: { done: number; total: number } | null;
   storageStats: { usedMb: number; tileCount: number };
+  autoCachedAreasCount?: number;
+  savedRoutesCount?: number;
   pendingReports: IncidentReport[];
   isBrowserOnline: boolean;
   settings: NavigationSettings;
@@ -46,6 +48,8 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
   downloadingRegionId,
   downloadProgress,
   storageStats,
+  autoCachedAreasCount = 0,
+  savedRoutesCount = 0,
   pendingReports,
   isBrowserOnline,
   settings,
@@ -75,12 +79,12 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
             )}
             <div className="min-w-0 text-xs">
               <div className="font-semibold text-slate-900 dark:text-slate-100">
-                {effectiveOffline ? 'Modo offline ativo' : 'Conectado ao vivo'}
+                {effectiveOffline ? 'Offline automático ativo' : 'Online · Cache automático ativo'}
               </div>
               <p className="text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
                 {effectiveOffline
-                  ? 'Mapa, busca local, cálculo de rota e voz PT-BR seguem funcionando nas regiões baixadas. Trânsito e novos relatos aguardam conexão.'
-                  : `Trânsito e alertas sincronizados${lastSyncedAt ? ` às ${formatTimeClock(lastSyncedAt)}` : ''}.`}
+                  ? 'Não precisa baixar nada: mapa em cache, ruas salvas, rotas recentes e voz PT-BR continuam funcionando. Trânsito ao vivo e novos relatos sincronizam quando voltar o sinal.'
+                  : `O app salva automaticamente o mapa, ruas locais e suas rotas enquanto você dirige${lastSyncedAt ? ` (sincronizado às ${formatTimeClock(lastSyncedAt)})` : ''}.`}
               </p>
             </div>
           </div>
@@ -110,11 +114,19 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
         <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 pt-2">
           <span className="flex items-center gap-1.5 font-medium">
             <HardDrive className="w-4 h-4" />
-            Armazenamento offline
+            Salvo automaticamente
           </span>
           <span className="tabular-nums font-medium text-slate-900 dark:text-slate-200">
-            {storageStats.usedMb.toFixed(2)} MB · {storageStats.tileCount} tiles
+            {storageStats.tileCount} tiles · {storageStats.usedMb.toFixed(1)} MB
           </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <div className="px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50 text-emerald-800 dark:text-emerald-300 font-medium">
+            {autoCachedAreasCount} área(s) de ruas
+          </div>
+          <div className="px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-800/50 text-blue-800 dark:text-blue-300 font-medium">
+            {savedRoutesCount} rota(s) salvas
+          </div>
         </div>
 
         <button
@@ -168,9 +180,9 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
       <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Regiões para download
+            Áreas extras (opcional p/ viagens)
           </h3>
-          {downloadedRegions.length > 0 && (
+          {(downloadedRegions.length > 0 || storageStats.tileCount > 0) && (
             <button
               type="button"
               onClick={onClearCache}
@@ -390,8 +402,8 @@ export const OfflinePanel: React.FC<OfflinePanelProps> = ({
         </button>
 
         {!downloadedIds.size && (
-          <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-snug">
-            Dica: baixe ao menos uma região acima (ex.: São Paulo Metropolitana) antes de testar o modo avião para garantir mapa, busca e rota offline reais.
+          <p className="text-[11px] text-emerald-700 dark:text-emerald-300 leading-snug">
+            O cache automático já salva o mapa, ruas e rotas por onde você passa. Só precisa baixar uma região acima se for viajar para uma cidade onde nunca abriu o app com internet.
           </p>
         )}
       </div>

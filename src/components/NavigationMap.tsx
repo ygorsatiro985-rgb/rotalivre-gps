@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import type {
   CityBoundary,
@@ -6,6 +6,7 @@ import type {
   IncidentReport,
   LatLng,
   LayerVisibility,
+  MapLabelItem,
   NearbyCategory,
   OfflineRegionPack,
   RiskArea,
@@ -25,11 +26,29 @@ import {
   haversineDistanceM,
   relativeMinutesAgo,
 } from '../lib/geo';
-import { getCartoTileTemplate } from '../lib/mapTiles';
+import { getMapTileConfig, type MapStyleId } from '../lib/mapTiles';
 import { computeSmoothCumulativeHeading, getVehicleSvg } from '../lib/vehicleIcons';
+import {
+  getEnforcementSvg,
+  getIncidentIconSvg,
+  getPolicePostSvg,
+  getRoadFeatureSvg,
+  getSpeedCameraSvg,
+  getTrafficBadgeSvg,
+  getTrafficSignalSvg,
+} from '../lib/mapIcons';
+
+export interface MapBoundsRect {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}
 
 interface NavigationMapProps {
   darkMode: boolean;
+  mapStyle?: MapStyleId;
+  mapLabels?: MapLabelItem[];
   isEffectivelyOffline: boolean;
   center: LatLng;
   zoom: number;
@@ -55,7 +74,7 @@ interface NavigationMapProps {
   layers: LayerVisibility;
   isNavigating: boolean;
   followDriver: boolean;
-  onMapMove?: (center: LatLng, zoom: number, bounds: { south: number; west: number; north: number; east: number }) => void;
+  onMapMove?: (center: LatLng, zoom: number, bounds: MapBoundsRect) => void;
   onMapClick?: (latlng: LatLng) => void;
   onSelectRoute?: (routeId: string) => void;
   onVoteIncident?: (id: string, vote: 'confirm' | 'gone') => void;
@@ -72,13 +91,13 @@ const TRAFFIC_COLORS: Record<TrafficSegment['severity'], string> = {
   parado: '#B91C1C',
 };
 
-const INCIDENT_STYLE: Record<IncidentCategory, { bg: string; fg: string; glyph: string }> = {
-  buraco: { bg: '#D97706', fg: '#FFFFFF', glyph: '!' },
-  objeto: { bg: '#EA580C', fg: '#FFFFFF', glyph: '▲' },
-  acidente: { bg: '#DC2626', fg: '#FFFFFF', glyph: '✕' },
-  interdicao: { bg: '#991B1B', fg: '#FFFFFF', glyph: '⛔' },
-  lentidao: { bg: '#B45309', fg: '#FFFFFF', glyph: '≈' },
-  blitz: { bg: '#1D4ED8', fg: '#FFFFFF', glyph: 'B' },
+const INCIDENT_ACCENT: Record<IncidentCategory, string> = {
+  buraco: '#D97706',
+  objeto: '#EA580C',
+  acidente: '#DC2626',
+  interdicao: '#991B1B',
+  lentidao: '#D97706',
+  blitz: '#1D4ED8',
 };
 
 const NEARBY_STYLE: Record<NearbyCategory, { bg: string; label: string; glyph: string }> = {
@@ -91,6 +110,66 @@ const NEARBY_STYLE: Record<NearbyCategory, { bg: string; label: string; glyph: s
   referencia: { bg: '#4F46E5', label: 'Referência', glyph: '★' },
 };
 
+const ROAD_FEATURE_META: Record<
+  RoadFeatureType,
+  { accent: string; label: string; minZoom: number; size: number; height: number; zIndex: number; priority: number }
+> = {
+  policia: {
+    accent: '#1E3A8A',
+    label: 'Posto Policial / PRF',
+    minZoom: 10,
+    size: 28,
+    height: 30,
+    zIndex: 320,
+    priority: 1,
+  },
+  fiscalizacao: {
+    accent: '#4338CA',
+    label: 'Fiscalização / Controle',
+    minZoom: 11,
+    size: 28,
+    height: 28,
+    zIndex: 310,
+    priority: 2,
+  },
+  pedagio: {
+    accent: '#0D9488',
+    label: 'Pedágio',
+    minZoom: 11,
+    size: 25,
+    height: 25,
+    zIndex: 230,
+    priority: 3,
+  },
+  lombada: {
+    accent: '#CA8A04',
+    label: 'Lombada / Redutor',
+    minZoom: 14,
+    size: 22,
+    height: 22,
+    zIndex: 210,
+    priority: 4,
+  },
+  pare: {
+    accent: '#B91C1C',
+    label: 'Placa de PARE',
+    minZoom: 15,
+    size: 21,
+    height: 21,
+    zIndex: 205,
+    priority: 5,
+  },
+  faixa: {
+    accent: '#334155',
+    label: 'Faixa de pedestre',
+    minZoom: 16,
+    size: 20,
+    height: 20,
+    zIndex: 200,
+    priority: 6,
+  },
+};
+
 function escapeHtml(text: string): string {
   return text
     .replaceAll('&', '&amp;')
@@ -100,8 +179,25 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
-export const NavigationMap: React.FC<NavigationMapProps> = ({
+function padBounds(b: MapBoundsRect, factor = 0.25): MapBoundsRect {
+  const dLat = Math.max(0.005, (b.north - b.south) * factor);
+  const dLng = Math.max(0.005, (b.east - b.west) * factor);
+  return {
+    south: b.south - dLat,
+    west: b.west - dLng,
+    north: b.north + dLat,
+    east: b.east + dLng,
+  };
+}
+
+function inBounds(lat: number, lng: number, b: MapBoundsRect): boolean {
+  return lat >= b.south && lat <= b.north && lng >= b.west && lng <= b.east;
+}
+
+const NavigationMapInner: React.FC<NavigationMapProps> = ({
   darkMode,
+  mapStyle = 'voyager',
+  mapLabels = [],
   isEffectivelyOffline,
   center,
   zoom,
@@ -109,7 +205,6 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
   driverHeading,
   driverAccuracyM = null,
   hasGpsFix = false,
-  driverSpeedKmh = 0,
   vehicleType = 'carro',
   origin,
   destination,
@@ -125,7 +220,6 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
   offlineRegions,
   nearbyPlaces = [],
   layers,
-  isNavigating,
   followDriver,
   onMapMove,
   onMapClick,
@@ -139,6 +233,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const canvasRendererRef = useRef<L.Canvas | null>(null);
 
   const offlineGraphLayerRef = useRef<L.LayerGroup | null>(null);
   const citiesLayerRef = useRef<L.LayerGroup | null>(null);
@@ -151,11 +246,27 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
   const incidentsLayerRef = useRef<L.LayerGroup | null>(null);
   const nearbyLayerRef = useRef<L.LayerGroup | null>(null);
   const pinsLayerRef = useRef<L.LayerGroup | null>(null);
+  const mapLabelsLayerRef = useRef<L.LayerGroup | null>(null);
   const driverMarkerRef = useRef<L.Marker | null>(null);
   const accuracyCircleRef = useRef<L.Circle | null>(null);
   const smoothHeadingRef = useRef<number>(0);
   const renderedVehicleTypeRef = useRef<VehicleIconType | null>(null);
+  const lastPanPosRef = useRef<LatLng | null>(null);
+  const isUserZoomingRef = useRef<boolean>(false);
 
+  // Local viewport state drives fast marker culling without forcing full App.tsx re-renders on drag
+  const [viewport, setViewport] = useState<{ zoom: number; bounds: MapBoundsRect }>({
+    zoom,
+    bounds: {
+      south: center.lat - 0.1,
+      west: center.lng - 0.1,
+      north: center.lat + 0.1,
+      east: center.lng + 0.1,
+    },
+  });
+
+  const driverLocationRef = useRef<LatLng>(driverLocation);
+  driverLocationRef.current = driverLocation;
   const onMapMoveRef = useRef(onMapMove);
   onMapMoveRef.current = onMapMove;
   const onMapClickRef = useRef(onMapClick);
@@ -170,16 +281,31 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
   onNavigateToPlaceRef.current = onNavigateToPlace;
   const nearbyPlacesRef = useRef<SearchPlace[]>(nearbyPlaces);
   nearbyPlacesRef.current = nearbyPlaces;
+  const followDriverRef = useRef<boolean>(followDriver);
+  followDriverRef.current = followDriver;
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once with Canvas renderer for smooth 60 FPS pan/zoom
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+
+    const canvasRenderer = L.canvas({ padding: 0.3 });
+    canvasRendererRef.current = canvasRenderer;
 
     const map = L.map(containerRef.current, {
       center: [center.lat, center.lng],
       zoom,
       zoomControl: false,
       attributionControl: true,
+      preferCanvas: true,
+      renderer: canvasRenderer,
+      zoomAnimation: true,
+      fadeAnimation: true,
+      markerZoomAnimation: true,
+      inertia: true,
+      inertiaDeceleration: 3000,
+      wheelDebounceTime: 60,
+      wheelPxPerZoomLevel: 90,
+      tapTolerance: 15,
     });
 
     offlineGraphLayerRef.current = L.layerGroup().addTo(map);
@@ -192,21 +318,35 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
     roadFeaturesLayerRef.current = L.layerGroup().addTo(map);
     incidentsLayerRef.current = L.layerGroup().addTo(map);
     nearbyLayerRef.current = L.layerGroup().addTo(map);
+    mapLabelsLayerRef.current = L.layerGroup().addTo(map);
     pinsLayerRef.current = L.layerGroup().addTo(map);
 
-    map.on('moveend', () => {
+    let moveEndTimer: number | null = null;
+    const syncViewport = () => {
       const c = map.getCenter();
       const b = map.getBounds();
-      onMapMoveRef.current?.(
-        { lat: c.lat, lng: c.lng },
-        map.getZoom(),
-        {
-          south: b.getSouth(),
-          west: b.getWest(),
-          north: b.getNorth(),
-          east: b.getEast(),
-        }
-      );
+      const rect: MapBoundsRect = {
+        south: b.getSouth(),
+        west: b.getWest(),
+        north: b.getNorth(),
+        east: b.getEast(),
+      };
+      const z = map.getZoom();
+      setViewport({ zoom: z, bounds: rect });
+      onMapMoveRef.current?.({ lat: c.lat, lng: c.lng }, z, rect);
+    };
+
+    map.on('zoomstart', () => {
+      isUserZoomingRef.current = true;
+    });
+
+    map.on('zoomend', () => {
+      isUserZoomingRef.current = false;
+    });
+
+    map.on('moveend', () => {
+      if (moveEndTimer !== null) window.clearTimeout(moveEndTimer);
+      moveEndTimer = window.setTimeout(syncViewport, 80);
     });
 
     map.on('dragstart', () => {
@@ -220,6 +360,19 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
     map.on('popupopen', (e: L.PopupEvent) => {
       const el = e.popup.getElement();
       if (!el) return;
+
+      // Lazily fill live distance without rebuilding markers every GPS update
+      const distSlot = el.querySelector<HTMLElement>('[data-dist-lat]');
+      if (distSlot) {
+        const lat = Number(distSlot.dataset.distLat);
+        const lng = Number(distSlot.dataset.distLng);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          distSlot.textContent = formatDistance(
+            haversineDistanceM(driverLocationRef.current, { lat, lng })
+          );
+        }
+      }
+
       el.querySelectorAll<HTMLButtonElement>('[data-vote-id]').forEach((btn) => {
         btn.onclick = () => {
           const id = btn.dataset.voteId;
@@ -243,23 +396,18 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
     });
 
     mapRef.current = map;
-
-    // Emit initial bounds
-    const b = map.getBounds();
-    onMapMoveRef.current?.(center, zoom, {
-      south: b.getSouth(),
-      west: b.getWest(),
-      north: b.getNorth(),
-      east: b.getEast(),
-    });
+    syncViewport();
 
     return () => {
+      if (moveEndTimer !== null) window.clearTimeout(moveEndTimer);
       map.remove();
       mapRef.current = null;
+      canvasRendererRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Tile layer switcher (Day/Night)
+  // Tile layer switcher with smooth tile caching buffer
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -269,23 +417,91 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       tileLayerRef.current = null;
     }
 
-    const tileUrl = getCartoTileTemplate(darkMode);
+    const cfg = getMapTileConfig(mapStyle, darkMode);
 
-    tileLayerRef.current = L.tileLayer(tileUrl, {
-      subdomains: 'abcd',
-      maxZoom: 20,
-      attribution: '&copy; OpenStreetMap &copy; CARTO',
+    tileLayerRef.current = L.tileLayer(cfg.url, {
+      subdomains: cfg.subdomains,
+      maxZoom: cfg.maxZoom,
+      maxNativeZoom: Math.min(19, cfg.maxZoom),
+      attribution: cfg.attribution,
+      keepBuffer: 3,
+      updateWhenZooming: false,
+      updateWhenIdle: false,
+      detectRetina: false,
     }).addTo(map);
-  }, [darkMode]);
+  }, [darkMode, mapStyle]);
 
-  // Render downloaded offline vector road graph as a guaranteed fallback in Airplane Mode
+  const culledBounds = padBounds(viewport.bounds, 0.25);
+  const vZoom = viewport.zoom;
+
+  // Highway shields (RJ-140, BR-101) & place labels (culled to viewport, capped for 60 FPS)
+  useEffect(() => {
+    const layer = mapLabelsLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!mapLabels.length) return;
+
+    // CARTO Voyager & OSM Standard already render crisp city/neighborhood labels in tiles;
+    // overlay OSM place names only in Night / Offline mode to prevent duplicate overlap & DOM lag.
+    const showPlaceLabels = darkMode || mapStyle === 'noturno' || isEffectivelyOffline;
+    const textColor = darkMode || mapStyle === 'noturno' ? '#F8FAFC' : '#1E293B';
+
+    let count = 0;
+    const MAX_LABELS = 24;
+
+    for (const lbl of mapLabels) {
+      if (count >= MAX_LABELS) break;
+      if (!inBounds(lbl.lat, lbl.lng, culledBounds)) continue;
+
+      if (lbl.kind === 'highway') {
+        if (vZoom < 10) continue;
+        const prefix = escapeHtml(lbl.statePrefix || '');
+        const num = escapeHtml(lbl.roadNumber || lbl.text);
+        const icon = L.divIcon({
+          className: 'rotalivre-marker',
+          html: `<div style="width:40px;height:36px;display:flex;align-items:center;justify-content:center;pointer-events:none;">
+            <svg viewBox="0 0 42 38" width="40" height="36" xmlns="http://www.w3.org/2000/svg">
+              <path d="M21 2 L38 11 L36 33 Q21 37 6 33 L4 11 Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="2.4" stroke-linejoin="round"/>
+              <text x="21" y="15" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="9" font-weight="700" fill="#0F172A">${prefix}</text>
+              <text x="21" y="29" text-anchor="middle" font-family="Outfit, sans-serif" font-size="13" font-weight="800" fill="#0F172A">${num}</text>
+            </svg>
+          </div>`,
+          iconSize: [40, 36],
+          iconAnchor: [20, 18],
+        });
+        L.marker([lbl.lat, lbl.lng], { icon, interactive: false, zIndexOffset: 120 }).addTo(layer);
+        count += 1;
+        continue;
+      }
+
+      if (!showPlaceLabels) continue;
+      if (lbl.kind === 'city' && (vZoom < 8 || vZoom > 13)) continue;
+      if (lbl.kind === 'town' && (vZoom < 10 || vZoom > 14)) continue;
+      if (lbl.kind === 'suburb' && (vZoom < 13 || vZoom > 16)) continue;
+
+      const fontSize = lbl.kind === 'city' ? 13 : lbl.kind === 'town' ? 12 : 11;
+      const fontWeight = lbl.kind === 'city' ? 800 : 700;
+      const icon = L.divIcon({
+        className: 'rotalivre-marker',
+        html: `<div class="rotalivre-map-label" style="font-size:${fontSize}px;font-weight:${fontWeight};color:${textColor};">${escapeHtml(
+          lbl.text
+        )}</div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      L.marker([lbl.lat, lbl.lng], { icon, interactive: false, zIndexOffset: 80 }).addTo(layer);
+      count += 1;
+    }
+  }, [mapLabels, mapStyle, darkMode, isEffectivelyOffline, vZoom, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
+
+  // Downloaded offline vector road graph (rendered on fast Canvas)
   useEffect(() => {
     const layer = offlineGraphLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const renderer = canvasRendererRef.current ?? undefined;
 
     for (const region of offlineRegions) {
-      // Subtle downloaded region bounding frame
       L.rectangle(
         [
           [region.bounds.south, region.bounds.west],
@@ -297,10 +513,10 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           dashArray: '4 6',
           fillOpacity: isEffectivelyOffline ? 0.04 : 0.0,
           interactive: false,
+          renderer,
         }
       ).addTo(layer);
 
-      // Draw actual offline road network edges when offline (always crisp even without raster tiles!)
       if (isEffectivelyOffline) {
         const nodeMap = new Map(region.nodes.map((n) => [n.id, n]));
         const labeledRoads = new Set<string>();
@@ -309,9 +525,12 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           const a = nodeMap.get(edge.from);
           const b = nodeMap.get(edge.to);
           if (!a || !b) continue;
+          if (!inBounds(a.lat, a.lng, culledBounds) && !inBounds(b.lat, b.lng, culledBounds)) {
+            continue;
+          }
           const isHighway = edge.highway === 'motorway' || edge.highway === 'trunk';
           const isMajor = isHighway || edge.highway === 'primary';
-          const poly = L.polyline(
+          L.polyline(
             [
               [a.lat, a.lng],
               [b.lat, b.lng],
@@ -327,16 +546,17 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
               weight: isHighway ? 5 : 2.5,
               opacity: 0.72,
               interactive: false,
+              renderer,
             }
           ).addTo(layer);
 
-          // Render deduplicated offline street name labels on major roads
           if (
             isMajor &&
+            vZoom >= 13 &&
             edge.name &&
             edge.name !== 'Via sem nome' &&
             !labeledRoads.has(edge.name) &&
-            labeledRoads.size < 28
+            labeledRoads.size < 18
           ) {
             labeledRoads.add(edge.name);
             const midLat = (a.lat + b.lat) / 2;
@@ -344,27 +564,25 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
             const roadIcon = L.divIcon({
               className: 'rotalivre-marker',
               html: `<div style="font-size:9px;font-weight:700;white-space:nowrap;padding:1px 4px;border-radius:4px;background:${
-                darkMode ? 'rgba(15,23,42,0.82)' : 'rgba(255,255,255,0.88)'
-              };color:${darkMode ? '#CBD5E1' : '#334155'};border:1px solid ${
-                darkMode ? 'rgba(71,85,105,0.5)' : 'rgba(148,163,184,0.45)'
-              };pointer-events:none;">${escapeHtml(edge.name)}</div>`,
+                darkMode ? 'rgba(15,23,42,0.85)' : 'rgba(255,255,255,0.9)'
+              };color:${darkMode ? '#CBD5E1' : '#334155'};pointer-events:none;">${escapeHtml(edge.name)}</div>`,
               iconSize: [0, 0],
               iconAnchor: [0, 0],
             });
             L.marker([midLat, midLng], { icon: roadIcon, interactive: false }).addTo(layer);
-            void poly;
           }
         }
       }
     }
-  }, [offlineRegions, isEffectivelyOffline, darkMode]);
+  }, [offlineRegions, isEffectivelyOffline, darkMode, vZoom, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
 
-  // City boundary polygons
+  // City boundary polygons (rendered on Canvas)
   useEffect(() => {
     const layer = citiesLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     if (!layers.cityBorders) return;
+    const renderer = canvasRendererRef.current ?? undefined;
 
     for (const city of cities) {
       L.polygon(city.polygon, {
@@ -374,31 +592,18 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         fillColor: darkMode ? '#1E3A8A' : '#3B82F6',
         fillOpacity: 0.03,
         interactive: false,
-      }).addTo(layer);
-
-      const labelIcon = L.divIcon({
-        className: 'rotalivre-marker',
-        html: `<div style="font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;white-space:nowrap;color:${
-          darkMode ? 'rgba(148,163,184,0.75)' : 'rgba(51,65,85,0.68)'
-        };text-shadow:${darkMode ? '0 1px 2px #0f172a' : '0 1px 2px #fff'};">${escapeHtml(
-          city.name
-        )}</div>`,
-        iconSize: [120, 16],
-        iconAnchor: [60, 8],
-      });
-      L.marker([city.center.lat, city.center.lng], {
-        icon: labelIcon,
-        interactive: false,
+        renderer,
       }).addTo(layer);
     }
   }, [cities, layers.cityBorders, darkMode]);
 
-  // Risk Areas with explicit source, referenceDate & historical disclaimer
+  // Risk Areas (rendered on Canvas)
   useEffect(() => {
     const layer = riskLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     if (!layers.riskAreas) return;
+    const renderer = canvasRendererRef.current ?? undefined;
 
     for (const area of riskAreas) {
       const color = area.level === 'alto' ? '#DC2626' : '#D97706';
@@ -408,6 +613,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         dashArray: '5 4',
         fillColor: color,
         fillOpacity: darkMode ? 0.19 : 0.14,
+        renderer,
       });
       poly.bindPopup(`
         <div style="min-width:210px;font-size:12px;line-height:1.4;">
@@ -427,12 +633,16 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
     }
   }, [riskAreas, layers.riskAreas, darkMode]);
 
-  // Live traffic overlay
+  // Live traffic overlay (colored Canvas polylines + crisp car-queue icons along congested stretches)
   useEffect(() => {
     const layer = trafficLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     if (!layers.traffic) return;
+    const renderer = canvasRendererRef.current ?? undefined;
+
+    let badgeCount = 0;
+    const MAX_TRAFFIC_BADGES = 44;
 
     for (const seg of traffic) {
       const color = TRAFFIC_COLORS[seg.severity];
@@ -443,6 +653,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         lineCap: 'round',
         lineJoin: 'round',
         dashArray: isEffectivelyOffline ? '6 8' : undefined,
+        renderer,
       });
       const label =
         seg.severity === 'parado'
@@ -452,7 +663,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           : seg.severity === 'moderado'
           ? 'Fluxo moderado'
           : 'Fluxo livre';
-      line.bindPopup(`
+      const popupHtml = `
         <div style="min-width:190px;font-size:12px;line-height:1.4;">
           <div style="font-weight:700;color:${color};">${label}</div>
           <div style="font-weight:600;margin-top:2px;">${escapeHtml(seg.roadName)}</div>
@@ -463,20 +674,87 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           ${seg.delayMin > 0 ? `<div>Atraso estimado: <strong>+${seg.delayMin} min</strong></div>` : ''}
           <div style="font-size:11px;opacity:0.7;margin-top:4px;">
             Atualizado às ${formatTimeClock(seg.updatedAt)}${
-        isEffectivelyOffline ? ' · <strong>Desatualizado (offline)</strong>' : ''
+        isEffectivelyOffline ? ' · <strong>Salvo offline</strong>' : ''
       }
           </div>
         </div>
-      `);
+      `;
+      line.bindPopup(popupHtml);
       line.addTo(layer);
-    }
-  }, [traffic, layers.traffic, isEffectivelyOffline]);
 
-  // Routes (alternative first, active on top)
+      // Show car/queue icons for real-time traffic (even from highway zoom for intenso/parado!)
+      const minBadgeZoom =
+        seg.severity === 'parado' || seg.severity === 'intenso'
+          ? 10
+          : seg.severity === 'moderado'
+          ? 11
+          : 13;
+
+      if (badgeCount >= MAX_TRAFFIC_BADGES || seg.points.length === 0 || vZoom < minBadgeZoom) {
+        continue;
+      }
+
+      // Distribute up to 3 car icons along longer heavy/stopped stretches, 1 at midpoint otherwise
+      const midIdx = Math.floor(seg.points.length / 2);
+      const anchorIndices: number[] =
+        (seg.severity === 'parado' || seg.severity === 'intenso') && seg.points.length >= 6 && vZoom >= 12
+          ? [Math.floor(seg.points.length * 0.25), midIdx, Math.floor(seg.points.length * 0.78)]
+          : [midIdx];
+
+      for (const idx of anchorIndices) {
+        if (badgeCount >= MAX_TRAFFIC_BADGES) break;
+        const pt = seg.points[idx];
+        if (!pt || !inBounds(pt[0], pt[1], culledBounds)) continue;
+        badgeCount += 1;
+
+        const isMid = idx === midIdx;
+        const showPill =
+          isMid &&
+          vZoom >= 12 &&
+          (seg.severity === 'intenso' || seg.severity === 'parado' || seg.delayMin > 0);
+        const iconSizePx = seg.severity === 'parado' ? 30 : seg.severity === 'intenso' ? 28 : 26;
+        const pillText =
+          seg.delayMin > 0 ? `+${seg.delayMin} min` : `${seg.avgSpeedKmh} km/h`;
+
+        const badgeHtml = showPill
+          ? `<div style="display:flex;align-items:center;gap:4px;background:#FFFFFF;border:2px solid ${color};border-radius:9999px;padding:1px 7px 1px 1px;white-space:nowrap;">
+              ${getTrafficBadgeSvg(seg.severity, 26)}
+              <span style="font-family:Outfit,Plus Jakarta Sans,sans-serif;font-size:10.5px;font-weight:800;color:${color};font-variant-numeric:tabular-nums;">${pillText}</span>
+            </div>`
+          : `<div style="width:${iconSizePx}px;height:${iconSizePx}px;display:flex;align-items:center;justify-content:center;">${getTrafficBadgeSvg(
+              seg.severity,
+              iconSizePx
+            )}</div>`;
+
+        const badgeIcon = L.divIcon({
+          className: 'rotalivre-marker',
+          html: badgeHtml,
+          iconSize: showPill ? [78, 30] : [iconSizePx, iconSizePx],
+          iconAnchor: showPill ? [39, 15] : [iconSizePx / 2, iconSizePx / 2],
+        });
+        const badgeMarker = L.marker([pt[0], pt[1]], {
+          icon: badgeIcon,
+          zIndexOffset:
+            seg.severity === 'parado'
+              ? 305
+              : seg.severity === 'intenso'
+              ? 295
+              : seg.severity === 'moderado'
+              ? 265
+              : 245,
+        });
+        badgeMarker.bindPopup(popupHtml);
+        badgeMarker.addTo(layer);
+      }
+    }
+  }, [traffic, layers.traffic, isEffectivelyOffline, vZoom, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
+
+  // Routes (rendered on Canvas)
   useEffect(() => {
     const layer = routesLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const renderer = canvasRendererRef.current ?? undefined;
 
     const ordered = [...routes].sort((a, b) => (a.id === selectedRouteId ? 1 : b.id === selectedRouteId ? -1 : 0));
     for (const r of ordered) {
@@ -487,6 +765,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           weight: 5,
           opacity: 0.72,
           dashArray: '8 6',
+          renderer,
         });
         alt.on('click', (e) => {
           L.DomEvent.stopPropagation(e);
@@ -494,7 +773,6 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         });
         alt.addTo(layer);
       } else {
-        // High-contrast casing + primary route stroke
         L.polyline(r.geometry, {
           color: darkMode ? '#0F172A' : '#FFFFFF',
           weight: 11,
@@ -502,6 +780,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           lineCap: 'round',
           lineJoin: 'round',
           interactive: false,
+          renderer,
         }).addTo(layer);
         L.polyline(r.geometry, {
           color: r.source === 'offline-graph' ? '#0D9488' : '#2563EB',
@@ -510,68 +789,81 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           lineCap: 'round',
           lineJoin: 'round',
           interactive: false,
+          renderer,
         }).addTo(layer);
       }
     }
   }, [routes, selectedRouteId, darkMode]);
 
-  // Traffic signals (registered OpenStreetMap points)
+  // Traffic signals (culled to viewport, zoom >= 12, max 40 DOM nodes)
   useEffect(() => {
     const layer = signalsLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-    if (!layers.signals) return;
+    if (!layers.signals || vZoom < 12) return;
 
+    const signalIcon = L.divIcon({
+      className: 'rotalivre-marker',
+      html: `<div style="width:22px;height:32px;display:flex;align-items:center;justify-content:center;">${getTrafficSignalSvg(
+        22,
+        32
+      )}</div>`,
+      iconSize: [22, 32],
+      iconAnchor: [11, 16],
+    });
+
+    let count = 0;
+    const MAX_SIGNALS = 40;
     for (const sig of signals) {
-      const icon = L.divIcon({
-        className: 'rotalivre-marker',
-        html: `<div style="width:20px;height:30px;background:#0F172A;border:2px solid #FFFFFF;border-radius:7px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2.5px;box-shadow:0 3px 8px rgba(0,0,0,0.42);">
-          <span style="width:5px;height:5px;border-radius:50%;background:#EF4444;box-shadow:0 0 4px #EF4444;"></span>
-          <span style="width:5px;height:5px;border-radius:50%;background:#F59E0B;box-shadow:0 0 4px #F59E0B;"></span>
-          <span style="width:5px;height:5px;border-radius:50%;background:#22C55E;box-shadow:0 0 4px #22C55E;"></span>
-        </div>`,
-        iconSize: [20, 30],
-        iconAnchor: [10, 15],
-      });
-      const marker = L.marker([sig.lat, sig.lng], { icon, zIndexOffset: 300 });
+      if (count >= MAX_SIGNALS) break;
+      if (!inBounds(sig.lat, sig.lng, culledBounds)) continue;
+      count += 1;
+
+      const marker = L.marker([sig.lat, sig.lng], { icon: signalIcon, zIndexOffset: 300 });
       marker.bindPopup(`
         <div style="min-width:190px;font-size:12px;line-height:1.4;">
-          <div style="font-weight:700;color:#0F172A;">Semáforo cadastrado</div>
+          <div style="font-weight:700;">Semáforo cadastrado</div>
           <div style="margin-top:2px;">${escapeHtml(sig.name)}</div>
-          <div style="font-size:11px;opacity:0.75;margin-top:4px;">
-            Fonte: ${escapeHtml(sig.source)}
-          </div>
+          <div style="font-size:11px;opacity:0.75;margin-top:4px;">Fonte: ${escapeHtml(sig.source)}</div>
           <div style="font-size:11px;margin-top:4px;padding:4px 6px;background:rgba(148,163,184,0.16);border-radius:6px;">
-            Exibe ponto cadastrado. A fase ao vivo do sinal exige integração com central semafórica municipal.
+            Ponto cadastrado no OpenStreetMap. Fase ao vivo exige central semafórica municipal.
           </div>
         </div>
       `);
       marker.addTo(layer);
     }
-  }, [signals, layers.signals]);
+  }, [signals, layers.signals, vZoom, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
 
-  // Speed cameras
+  // Speed cameras (culled to viewport, never rebuilt on driver movement — lazy distance on popupopen!)
   useEffect(() => {
     const layer = camerasLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-    if (!layers.cameras) return;
+    if (!layers.cameras || vZoom < 10) return;
 
+    let count = 0;
+    const MAX_CAMERAS = 45;
     for (const cam of cameras) {
-      const limitText = cam.reliableLimit && cam.maxSpeedKmh ? String(cam.maxSpeedKmh) : '📷';
+      if (count >= MAX_CAMERAS) break;
+      if (!inBounds(cam.lat, cam.lng, culledBounds)) continue;
+      count += 1;
+
       const icon = L.divIcon({
         className: 'rotalivre-marker',
-        html: `<div style="width:30px;height:30px;border-radius:50%;background:#FFFFFF;border:3.5px solid #DC2626;color:#0F172A;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${cam.reliableLimit && cam.maxSpeedKmh ? '11px' : '12px'};font-variant-numeric:tabular-nums;box-shadow:0 3px 10px rgba(15,23,42,0.42);">${limitText}</div>`,
-        iconSize: [30, 30],
-        iconAnchor: [15, 15],
+        html: `<div style="width:32px;height:32px;display:flex;align-items:center;justify-content:center;">${getSpeedCameraSvg(
+          cam.maxSpeedKmh,
+          cam.reliableLimit,
+          32
+        )}</div>`,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16],
       });
-      const dist = formatDistance(haversineDistanceM(driverLocation, { lat: cam.lat, lng: cam.lng }));
       const marker = L.marker([cam.lat, cam.lng], { icon, zIndexOffset: 350 });
       marker.bindPopup(`
         <div style="min-width:195px;font-size:12px;line-height:1.4;">
           <div style="font-weight:700;color:#DC2626;">${escapeHtml(cam.name)}</div>
           <div style="font-weight:600;margin-top:2px;">${escapeHtml(cam.roadName)}</div>
-          <div style="opacity:0.8;">${escapeHtml(cam.direction)} · ${dist}</div>
+          <div style="opacity:0.8;">${escapeHtml(cam.direction)} · <span data-dist-lat="${cam.lat}" data-dist-lng="${cam.lng}">—</span></div>
           <div style="margin-top:4px;">
             Limite: <strong>${cam.reliableLimit && cam.maxSpeedKmh ? `${cam.maxSpeedKmh} km/h` : 'Não informado / verifique placa'}</strong>
           </div>
@@ -580,114 +872,135 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       `);
       marker.addTo(layer);
     }
-  }, [cameras, layers.cameras, driverLocation.lat.toFixed(3), driverLocation.lng.toFixed(3)]);
+  }, [cameras, layers.cameras, vZoom, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
 
-  // Road safety features (lombadas, placas de PARE, pedágios, polícia/PRF, faixas de pedestre)
+  // Police posts, enforcement checkpoints & road safety features (culled, prioritized, capped at 70!)
   useEffect(() => {
     const layer = roadFeaturesLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-    if (!layers.roadFeatures) return;
+    if ((!layers.police && !layers.enforcement && !layers.roadFeatures) || vZoom < 10) return;
 
-    const meta: Record<RoadFeatureType, { bg: string; fg: string; border: string; label: string; glyph: string; minZoom: number; size: number; radius: string }> = {
-      pedagio: {
-        bg: '#0D9488',
-        fg: '#FFFFFF',
-        border: '#FFFFFF',
-        label: 'Pedágio',
-        glyph: 'R$',
-        minZoom: 11,
-        size: 24,
-        radius: '7px',
-      },
-      policia: {
-        bg: '#1E40AF',
-        fg: '#FFFFFF',
-        border: '#FFFFFF',
-        label: 'Polícia / PRF',
-        glyph: '★',
-        minZoom: 12,
-        size: 24,
-        radius: '7px',
-      },
-      lombada: {
-        bg: '#F59E0B',
-        fg: '#0F172A',
-        border: '#FFFFFF',
-        label: 'Lombada / Redutor',
-        glyph: '⌒',
-        minZoom: 14,
-        size: 21,
-        radius: '5px',
-      },
-      pare: {
-        bg: '#B91C1C',
-        fg: '#FFFFFF',
-        border: '#FFFFFF',
-        label: 'Placa de PARE',
-        glyph: 'P',
-        minZoom: 15,
-        size: 19,
-        radius: '4px',
-      },
-      faixa: {
-        bg: '#475569',
-        fg: '#FFFFFF',
-        border: '#FFFFFF',
-        label: 'Faixa de pedestre',
-        glyph: '≡',
-        minZoom: 15,
-        size: 18,
-        radius: '50%',
-      },
-    };
-
+    const visibleCandidates: RoadFeature[] = [];
     for (const rf of roadFeatures) {
-      const m = meta[rf.type];
-      if (!m || zoom < m.minZoom) continue;
-      const icon = L.divIcon({
-        className: 'rotalivre-marker',
-        html: `<div style="width:${m.size}px;height:${m.size}px;border-radius:${m.radius};background:${m.bg};color:${m.fg};border:1.5px solid ${m.border};display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${rf.type === 'pedagio' ? '9px' : '12px'};box-shadow:0 2px 6px rgba(15,23,42,0.34);">${m.glyph}</div>`,
-        iconSize: [m.size, m.size],
-        iconAnchor: [m.size / 2, m.size / 2],
-      });
-      const marker = L.marker([rf.lat, rf.lng], { icon, zIndexOffset: 200 });
+      if (rf.type === 'policia' && !layers.police) continue;
+      if (rf.type === 'fiscalizacao' && !layers.enforcement) continue;
+      if (rf.type !== 'policia' && rf.type !== 'fiscalizacao' && !layers.roadFeatures) continue;
+
+      const m = ROAD_FEATURE_META[rf.type];
+      if (!m || vZoom < m.minZoom) continue;
+      if (!inBounds(rf.lat, rf.lng, culledBounds)) continue;
+      visibleCandidates.push(rf);
+    }
+
+    // Prioritize police posts & enforcement checkpoints so crosswalks/bumps never crowd them out
+    visibleCandidates.sort((a, b) => ROAD_FEATURE_META[a.type].priority - ROAD_FEATURE_META[b.type].priority);
+
+    const MAX_FEATURES = 70;
+    const policeIcon = L.divIcon({
+      className: 'rotalivre-marker',
+      html: `<div style="width:28px;height:30px;display:flex;align-items:center;justify-content:center;">${getPolicePostSvg(
+        28
+      )}</div>`,
+      iconSize: [28, 30],
+      iconAnchor: [14, 15],
+    });
+    const enforcementIcon = L.divIcon({
+      className: 'rotalivre-marker',
+      html: `<div style="width:28px;height:28px;display:flex;align-items:center;justify-content:center;">${getEnforcementSvg(
+        28
+      )}</div>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14],
+    });
+
+    for (let i = 0; i < Math.min(MAX_FEATURES, visibleCandidates.length); i += 1) {
+      const rf = visibleCandidates[i];
+      const m = ROAD_FEATURE_META[rf.type];
+      const icon =
+        rf.type === 'policia'
+          ? policeIcon
+          : rf.type === 'fiscalizacao'
+          ? enforcementIcon
+          : L.divIcon({
+              className: 'rotalivre-marker',
+              html: `<div style="width:${m.size}px;height:${m.height}px;display:flex;align-items:center;justify-content:center;">${getRoadFeatureSvg(
+                rf.type,
+                m.size
+              )}</div>`,
+              iconSize: [m.size, m.height],
+              iconAnchor: [m.size / 2, m.height / 2],
+            });
+
+      const marker = L.marker([rf.lat, rf.lng], { icon, zIndexOffset: m.zIndex });
+      const hint =
+        rf.type === 'policia'
+          ? 'Unidade fixa cadastrada no OpenStreetMap (PRF, PM ou Polícia Civil).'
+          : rf.type === 'fiscalizacao'
+          ? 'Posto de fiscalização, balança ou controle viário cadastrado no OpenStreetMap.'
+          : '';
       marker.bindPopup(`
-        <div style="min-width:170px;font-size:12px;line-height:1.4;">
-          <div style="font-weight:700;color:${m.bg};">${m.label}</div>
-          <div style="margin-top:2px;">${escapeHtml(rf.name)}</div>
+        <div style="min-width:185px;font-size:12px;line-height:1.4;">
+          <div style="font-weight:700;color:${m.accent};">${m.label}</div>
+          <div style="font-weight:600;margin-top:2px;">${escapeHtml(rf.name)}</div>
+          <div style="opacity:0.8;margin-top:2px;">Distância: <strong data-dist-lat="${rf.lat}" data-dist-lng="${rf.lng}">—</strong></div>
           ${rf.maxSpeedKmh ? `<div style="margin-top:3px;">Velocidade sugerida: <strong>${rf.maxSpeedKmh} km/h</strong></div>` : ''}
+          ${hint ? `<div style="font-size:11px;margin-top:4px;padding:4px 6px;background:rgba(148,163,184,0.16);border-radius:6px;">${hint}</div>` : ''}
           <div style="font-size:11px;opacity:0.7;margin-top:3px;">Fonte: ${escapeHtml(rf.source)}</div>
         </div>
       `);
       marker.addTo(layer);
     }
-  }, [roadFeatures, layers.roadFeatures, zoom]);
+  }, [
+    roadFeatures,
+    layers.police,
+    layers.enforcement,
+    layers.roadFeatures,
+    vZoom,
+    culledBounds.south,
+    culledBounds.west,
+    culledBounds.north,
+    culledBounds.east,
+  ]);
 
-  // Incidents (buracos, objetos, acidentes, interdições, blitz confirmadas)
+  // Incidents (blitz, acidentes, buracos, objetos, interdições, lentidão — culled, lazy distance on popupopen)
   useEffect(() => {
     const layer = incidentsLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     if (!layers.incidents) return;
 
+    let count = 0;
+    const MAX_INCIDENTS = 50;
     for (const inc of incidents) {
-      const style = INCIDENT_STYLE[inc.category];
+      if (count >= MAX_INCIDENTS) break;
+      if (!inBounds(inc.lat, inc.lng, culledBounds)) continue;
+      count += 1;
+
+      const accent = INCIDENT_ACCENT[inc.category];
+      const isBlitz = inc.category === 'blitz';
+      const w = isBlitz ? 32 : 30;
+      const h = isBlitz ? 34 : 30;
       const icon = L.divIcon({
         className: 'rotalivre-marker',
-        html: `<div style="width:28px;height:28px;border-radius:10px;background:${style.bg};color:${style.fg};border:2px solid #FFFFFF;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;box-shadow:0 3px 10px rgba(15,23,42,0.38);">${style.glyph}</div>`,
-        iconSize: [28, 28],
-        iconAnchor: [14, 14],
+        html: `<div style="width:${w}px;height:${h}px;display:flex;align-items:center;justify-content:center;">${getIncidentIconSvg(
+          inc.category,
+          w
+        )}</div>`,
+        iconSize: [w, h],
+        iconAnchor: [w / 2, h / 2],
       });
-      const dist = formatDistance(haversineDistanceM(driverLocation, { lat: inc.lat, lng: inc.lng }));
-      const marker = L.marker([inc.lat, inc.lng], { icon });
+      const marker = L.marker([inc.lat, inc.lng], {
+        icon,
+        zIndexOffset: isBlitz ? 410 : 380,
+      });
       marker.bindPopup(`
         <div style="min-width:215px;font-size:12px;line-height:1.4;">
-          <div style="font-weight:700;color:${style.bg};">${escapeHtml(estimateIncidentCategoryLabel(inc.category))}</div>
+          <div style="font-weight:700;color:${accent};">${escapeHtml(estimateIncidentCategoryLabel(inc.category))}</div>
           <div style="font-weight:600;margin-top:2px;">${escapeHtml(inc.title)}</div>
           ${inc.description ? `<div style="opacity:0.85;margin-top:2px;">${escapeHtml(inc.description)}</div>` : ''}
           <div style="margin-top:5px;opacity:0.82;">
-            ${escapeHtml(inc.roadName)} · ${escapeHtml(inc.direction)} · <strong>${dist}</strong>
+            ${escapeHtml(inc.roadName)} · ${escapeHtml(inc.direction)} · <strong data-dist-lat="${inc.lat}" data-dist-lng="${inc.lng}">—</strong>
           </div>
           <div style="font-size:11px;opacity:0.7;margin-top:3px;">
             ${relativeMinutesAgo(inc.createdAt)} · ${escapeHtml(inc.sourceLabel)}${
@@ -706,15 +1019,21 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       `);
       marker.addTo(layer);
     }
-  }, [incidents, layers.incidents, driverLocation.lat.toFixed(3), driverLocation.lng.toFixed(3)]);
+  }, [incidents, layers.incidents, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
 
-  // Nearby places (bares, mercados, postos, farmácias, restaurantes, hospitais, referências)
+  // Nearby places (culled to viewport, lazy distance on popupopen)
   useEffect(() => {
     const layer = nearbyLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
 
+    let count = 0;
+    const MAX_NEARBY = 40;
     for (const place of nearbyPlaces) {
+      if (count >= MAX_NEARBY) break;
+      if (!inBounds(place.lat, place.lng, culledBounds)) continue;
+      count += 1;
+
       const cat: NearbyCategory =
         place.category && place.category in NEARBY_STYLE
           ? (place.category as NearbyCategory)
@@ -722,18 +1041,17 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       const style = NEARBY_STYLE[cat];
       const icon = L.divIcon({
         className: 'rotalivre-marker',
-        html: `<div style="width:24px;height:24px;border-radius:9999px;background:${style.bg};color:#FFFFFF;border:2px solid #FFFFFF;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;box-shadow:0 2px 7px rgba(15,23,42,0.34);">${style.glyph}</div>`,
+        html: `<div style="width:24px;height:24px;border-radius:9999px;background:${style.bg};color:#FFFFFF;border:2px solid #FFFFFF;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:11px;">${style.glyph}</div>`,
         iconSize: [24, 24],
         iconAnchor: [12, 12],
       });
-      const dist = formatDistance(haversineDistanceM(driverLocation, { lat: place.lat, lng: place.lng }));
       const marker = L.marker([place.lat, place.lng], { icon });
       marker.bindPopup(`
         <div style="min-width:190px;font-size:12px;line-height:1.4;">
           <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:${style.bg};">${escapeHtml(style.label)}</div>
           <div style="font-weight:700;margin-top:2px;">${escapeHtml(place.name)}</div>
           <div style="opacity:0.8;margin-top:1px;">${escapeHtml(place.subtitle)}</div>
-          <div style="opacity:0.75;margin-top:3px;font-variant-numeric:tabular-nums;">Distância: <strong>${dist}</strong></div>
+          <div style="opacity:0.75;margin-top:3px;font-variant-numeric:tabular-nums;">Distância: <strong data-dist-lat="${place.lat}" data-dist-lng="${place.lng}">—</strong></div>
           <button data-nav-place-id="${escapeHtml(place.id)}" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:none;background:#2563EB;color:#fff;font-size:11px;font-weight:700;cursor:pointer;">
             Ir para cá
           </button>
@@ -741,13 +1059,14 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       `);
       marker.addTo(layer);
     }
-  }, [nearbyPlaces, driverLocation.lat.toFixed(3), driverLocation.lng.toFixed(3)]);
+  }, [nearbyPlaces, culledBounds.south, culledBounds.west, culledBounds.north, culledBounds.east]);
 
   // Origin & Destination pins
   useEffect(() => {
     const layer = pinsLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const renderer = canvasRendererRef.current ?? undefined;
 
     if (origin) {
       L.circleMarker([origin.lat, origin.lng], {
@@ -756,6 +1075,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         weight: 2.5,
         fillColor: '#0F172A',
         fillOpacity: 1,
+        renderer,
       }).addTo(layer);
     }
 
@@ -793,8 +1113,8 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       return;
     }
 
-    // Subtle GPS accuracy halo — hide oversized cell-tower circles when zoomed out or >350m
-    const showHalo = zoom >= 12 && (driverAccuracyM === null || driverAccuracyM <= 350);
+    // Subtle GPS accuracy halo — hide oversized circles when zoomed out or >350m
+    const showHalo = vZoom >= 12 && (driverAccuracyM === null || driverAccuracyM <= 350);
     if (showHalo) {
       const radiusM = Math.max(10, Math.min(180, driverAccuracyM ?? 22));
       if (!accuracyCircleRef.current) {
@@ -806,6 +1126,7 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
           fillColor: '#3B82F6',
           fillOpacity: 0.12,
           interactive: false,
+          renderer: canvasRendererRef.current ?? undefined,
         }).addTo(map);
       } else {
         accuracyCircleRef.current.setLatLng([driverLocation.lat, driverLocation.lng]);
@@ -816,7 +1137,6 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
       accuracyCircleRef.current = null;
     }
 
-    // Smooth shortest-angle heading (avoids 359° -> 1° backwards spin and locks angle when stopped)
     if (Number.isFinite(driverHeading)) {
       smoothHeadingRef.current = computeSmoothCumulativeHeading(
         smoothHeadingRef.current,
@@ -862,22 +1182,17 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
         rotator.style.transform = `rotate(${smoothHeadingRef.current.toFixed(1)}deg)`;
       }
     }
+  }, [driverLocation.lat, driverLocation.lng, driverHeading, driverAccuracyM, hasGpsFix, vehicleType, vZoom]);
 
-    if (followDriver) {
-      map.panTo([driverLocation.lat, driverLocation.lng], { animate: true, duration: 0.35 });
-    }
-  }, [
-    driverLocation.lat,
-    driverLocation.lng,
-    driverHeading,
-    driverAccuracyM,
-    hasGpsFix,
-    vehicleType,
-    zoom,
-    driverSpeedKmh,
-    isNavigating,
-    followDriver,
-  ]);
+  // Smooth follow pan decoupled from zoom so pinch-zooming never fights the GPS marker
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !hasGpsFix || !followDriverRef.current || isUserZoomingRef.current) return;
+    const prev = lastPanPosRef.current;
+    if (prev && haversineDistanceM(prev, driverLocation) < 4) return;
+    lastPanPosRef.current = driverLocation;
+    map.panTo([driverLocation.lat, driverLocation.lng], { animate: true, duration: 0.35 });
+  }, [driverLocation.lat, driverLocation.lng, hasGpsFix, followDriver]);
 
   // Imperative camera commands
   useEffect(() => {
@@ -907,3 +1222,5 @@ export const NavigationMap: React.FC<NavigationMapProps> = ({
     />
   );
 };
+
+export const NavigationMap = memo(NavigationMapInner);

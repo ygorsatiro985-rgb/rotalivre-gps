@@ -7,6 +7,7 @@ const config = {
     allowMixedContent: false,
     captureInput: true,
     webContentsDebuggingEnabled: false,
+    backgroundColor: '#0F172A',
   },
   server: {
     androidScheme: 'https',

@@ -149,7 +149,7 @@ export interface TrafficSignal {
   source: string;
 }
 
-export type RoadFeatureType = 'lombada' | 'faixa' | 'pare' | 'pedagio' | 'policia';
+export type RoadFeatureType = 'lombada' | 'faixa' | 'pare' | 'pedagio' | 'policia' | 'fiscalizacao';
 
 export interface RoadFeature {
   id: string;
@@ -159,6 +159,16 @@ export interface RoadFeature {
   lng: number;
   maxSpeedKmh?: number | null;
   source: string;
+}
+
+export interface MapLabelItem {
+  id: string;
+  kind: 'city' | 'town' | 'suburb' | 'highway';
+  text: string;
+  statePrefix?: string;
+  roadNumber?: string;
+  lat: number;
+  lng: number;
 }
 
 export interface RiskArea {
@@ -214,7 +224,7 @@ export interface OfflineRegionPack {
   estimatedMb: number;
   downloadedAt?: string;
   tilesCached?: number;
-  source: 'curated' | 'custom-osm';
+  source: 'curated' | 'custom-osm' | 'auto-cache';
   nodes: RoadNode[];
   edges: RoadEdge[];
   pois: SearchPlace[];
@@ -228,6 +238,8 @@ export interface LayerVisibility {
   traffic: boolean;
   cameras: boolean;
   signals: boolean;
+  police: boolean;
+  enforcement: boolean;
   roadFeatures: boolean;
   incidents: boolean;
   riskAreas: boolean;
@@ -237,6 +249,7 @@ export interface LayerVisibility {
 export interface NavigationSettings {
   voiceEnabled: boolean;
   copilotActive: boolean;
+  alwaysListen: boolean;
   soundAlertsEnabled: boolean;
   localNotificationsEnabled: boolean;
   cameraAlertDistanceM: number;

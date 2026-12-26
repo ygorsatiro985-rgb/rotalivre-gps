@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { voiceNav } from '../lib/voice';
+import { backgroundAudio } from '../lib/backgroundAudio';
 
 export type VoiceConversationState =
   | 'idle'
@@ -50,31 +51,60 @@ function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance) | nul
   return win.SpeechRecognition || win.webkitSpeechRecognition || null;
 }
 
+function normalizePt(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Short commands that interrupt the AI while it is speaking (barge-in without touching the screen)
+const BARGE_IN_STOP_REGEX =
+  /^(para|parar|para ai|para agora|para de falar|parar de falar|espera|pausa|chega|chega de falar|silencio|silenciar|fica quieto|fica quieta|quieto|quieta|cala|cala a boca|pode parar|para ia|calar ia|parar voz|para a voz)$/;
+
+const BARGE_IN_WAKE_PREFIX_REGEX =
+  /^(?:ei ia|oi ia|ola ia|ok ia|rota livre|rotalivre|para de falar|para|parar|espera|ei|escuta|fala comigo)(?:\s+(.+))?$/;
+
 interface UseHandsFreeOptions {
   isNavigating: boolean;
   isThinking: boolean;
   copilotActive: boolean;
   voiceEnabled: boolean;
+  autoStart?: boolean;
+  allowOutsideNavigation?: boolean;
+  keepScreenAwake?: boolean;
   onTranscript: (text: string) => void;
+  onVoiceInterrupt?: () => void;
 }
 
 /**
- * Hands-free two-way voice conversation hook for safe driving.
- * - Continuously listens in pt-BR while enabled during navigation.
- * - Automatically pauses listening while TTS is speaking so the AI never hears itself.
- * - Acquires Screen Wake Lock during navigation so the driver never has to tap/unlock.
+ * Zero-touch hands-free two-way voice conversation hook for safe driving.
+ * - Auto-starts listening in pt-BR without requiring the driver to touch a mic button.
+ * - If the browser blocks autoplay/mic prior to a gesture, arms automatically on the very first touch/key anywhere.
+ * - Supports voice barge-in: even while the AI is speaking, saying "para", "silêncio", "espera" or "ei IA ..."
+ *   silences the AI immediately without touching the screen, while filtering out the AI's own echoed words.
+ * - Maintains background audio session (Media Session + silent keep-alive) for screen-off guidance.
  */
 export function useHandsFreeCopilot({
   isNavigating,
   isThinking,
   copilotActive,
   voiceEnabled,
+  autoStart = true,
+  allowOutsideNavigation = true,
+  keepScreenAwake = true,
   onTranscript,
+  onVoiceInterrupt,
 }: UseHandsFreeOptions) {
   const [supported] = useState<boolean>(() => Boolean(getSpeechRecognitionCtor()));
-  const [enabled, setEnabled] = useState<boolean>(false);
+  const [enabled, setEnabled] = useState<boolean>(
+    () => Boolean(getSpeechRecognitionCtor()) && autoStart && copilotActive
+  );
   const [state, setState] = useState<VoiceConversationState>(() =>
-    getSpeechRecognitionCtor() ? 'idle' : 'unsupported'
+    getSpeechRecognitionCtor() ? (autoStart && copilotActive ? 'listening' : 'idle') : 'unsupported'
   );
   const [heardTranscript, setHeardTranscript] = useState<string>('');
   const [isAiSpeaking, setIsAiSpeaking] = useState<boolean>(() => voiceNav.isSpeaking());
@@ -82,22 +112,39 @@ export function useHandsFreeCopilot({
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const restartTimerRef = useRef<number | null>(null);
   const clearTranscriptTimerRef = useRef<number | null>(null);
-  const enabledRef = useRef<boolean>(false);
+  const enabledRef = useRef<boolean>(enabled);
+  const autoStartRef = useRef<boolean>(autoStart);
+  const userPausedRef = useRef<boolean>(false);
   const isNavigatingRef = useRef<boolean>(isNavigating);
+  const allowOutsideRef = useRef<boolean>(allowOutsideNavigation);
   const isThinkingRef = useRef<boolean>(isThinking);
   const isSpeakingRef = useRef<boolean>(voiceNav.isSpeaking());
   const copilotActiveRef = useRef<boolean>(copilotActive);
   const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   const onTranscriptRef = useRef(onTranscript);
+  const onVoiceInterruptRef = useRef(onVoiceInterrupt);
   const startingRef = useRef<boolean>(false);
+  const needsGestureRef = useRef<boolean>(false);
+  const deniedAttemptsRef = useRef<number>(0);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   enabledRef.current = enabled;
+  autoStartRef.current = autoStart;
   isNavigatingRef.current = isNavigating;
+  allowOutsideRef.current = allowOutsideNavigation;
   isThinkingRef.current = isThinking;
   copilotActiveRef.current = copilotActive;
   voiceEnabledRef.current = voiceEnabled;
   onTranscriptRef.current = onTranscript;
+  onVoiceInterruptRef.current = onVoiceInterrupt;
+
+  const canListenNow = useCallback(() => {
+    return (
+      enabledRef.current &&
+      copilotActiveRef.current &&
+      (isNavigatingRef.current || allowOutsideRef.current)
+    );
+  }, []);
 
   const clearRestartTimer = useCallback(() => {
     if (restartTimerRef.current !== null) {
@@ -123,11 +170,17 @@ export function useHandsFreeCopilot({
     }
   }, [clearRestartTimer]);
 
-  const startRecognitionLoop = useCallback(() => {
-    if (!enabledRef.current || !isNavigatingRef.current || !copilotActiveRef.current) {
-      return;
+  const scheduleTranscriptClear = useCallback((ms = 4500) => {
+    if (clearTranscriptTimerRef.current !== null) {
+      window.clearTimeout(clearTranscriptTimerRef.current);
     }
-    if (isSpeakingRef.current || isThinkingRef.current) {
+    clearTranscriptTimerRef.current = window.setTimeout(() => {
+      setHeardTranscript('');
+    }, ms);
+  }, []);
+
+  const startRecognitionLoop = useCallback(() => {
+    if (!canListenNow() || isThinkingRef.current) {
       return;
     }
     const Rec = getSpeechRecognitionCtor();
@@ -144,7 +197,7 @@ export function useHandsFreeCopilot({
     try {
       const rec = new Rec();
       rec.lang = 'pt-BR';
-      rec.continuous = false; // Safer restart loop across mobile Chrome & Android WebView
+      rec.continuous = false; // Reliable restart loop across Android Chrome & WebViews
       rec.interimResults = true;
       rec.maxAlternatives = 1;
 
@@ -165,20 +218,65 @@ export function useHandsFreeCopilot({
           }
         }
 
+        const candidateRaw = (finalText || interimText).trim();
+        if (!candidateRaw) return;
+        const norm = normalizePt(candidateRaw);
+        if (!norm) return;
+
+        // While AI is speaking: allow ONLY explicit barge-in stop/wake commands
+        // and filter out any echo matching what the AI is currently saying.
+        if (isSpeakingRef.current) {
+          const spokenNow = voiceNav.getCurrentText();
+          if (spokenNow && norm.length >= 6 && spokenNow.includes(norm)) {
+            return; // Ignore echoed AI speech
+          }
+
+          if (BARGE_IN_STOP_REGEX.test(norm)) {
+            setHeardTranscript(candidateRaw);
+            scheduleTranscriptClear(3000);
+            voiceNav.stop();
+            isSpeakingRef.current = false;
+            setIsAiSpeaking(false);
+            onVoiceInterruptRef.current?.();
+            stopRecognition();
+            setState('listening');
+            clearRestartTimer();
+            restartTimerRef.current = window.setTimeout(() => {
+              startRecognitionLoop();
+            }, 220);
+            return;
+          }
+
+          const wakeMatch = norm.match(BARGE_IN_WAKE_PREFIX_REGEX);
+          if (wakeMatch && finalText) {
+            const remainder = (wakeMatch[1] || '').trim();
+            setHeardTranscript(candidateRaw);
+            scheduleTranscriptClear(4000);
+            voiceNav.stop();
+            isSpeakingRef.current = false;
+            setIsAiSpeaking(false);
+            onVoiceInterruptRef.current?.();
+            stopRecognition();
+            if (remainder.length >= 3) {
+              onTranscriptRef.current(remainder);
+            } else {
+              setState('listening');
+              clearRestartTimer();
+              restartTimerRef.current = window.setTimeout(() => {
+                startRecognitionLoop();
+              }, 220);
+            }
+          }
+          return;
+        }
+
         if (interimText) {
           setHeardTranscript(interimText);
         }
 
         if (finalText) {
           setHeardTranscript(finalText);
-          if (clearTranscriptTimerRef.current !== null) {
-            window.clearTimeout(clearTranscriptTimerRef.current);
-          }
-          clearTranscriptTimerRef.current = window.setTimeout(() => {
-            setHeardTranscript('');
-          }, 4500);
-
-          // Pause recognizer while processing & replying
+          scheduleTranscriptClear(4500);
           stopRecognition();
           onTranscriptRef.current(finalText);
         }
@@ -188,77 +286,90 @@ export function useHandsFreeCopilot({
         const code = ev?.error || '';
         startingRef.current = false;
         recognitionRef.current = null;
-        if (code === 'not-allowed' || code === 'service-not-allowed') {
+        if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+          needsGestureRef.current = true;
+          deniedAttemptsRef.current += 1;
+          if (autoStartRef.current && !userPausedRef.current && deniedAttemptsRef.current <= 2) {
+            setState('denied');
+            return;
+          }
           setEnabled(false);
           enabledRef.current = false;
           setState('denied');
           return;
         }
-        if (code === 'audio-capture') {
-          setEnabled(false);
-          enabledRef.current = false;
-          setState('denied');
-          return;
-        }
-        // Transient errors (no-speech, aborted, network): retry gently
-        if (enabledRef.current && isNavigatingRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+        // Transient errors (no-speech, aborted, network): keep listening seamlessly
+        if (canListenNow() && !isThinkingRef.current) {
           clearRestartTimer();
           restartTimerRef.current = window.setTimeout(() => {
             startRecognitionLoop();
-          }, code === 'no-speech' ? 450 : 900);
+          }, code === 'no-speech' ? 350 : 900);
         }
       };
 
       rec.onend = () => {
         startingRef.current = false;
         recognitionRef.current = null;
-        if (enabledRef.current && isNavigatingRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+        if (canListenNow() && !isThinkingRef.current && !needsGestureRef.current) {
           clearRestartTimer();
           restartTimerRef.current = window.setTimeout(() => {
             startRecognitionLoop();
-          }, 350);
+          }, 260);
         }
       };
 
       recognitionRef.current = rec;
       rec.start();
+      needsGestureRef.current = false;
+      deniedAttemptsRef.current = 0;
       startingRef.current = false;
-      setState('listening');
+      setState(isSpeakingRef.current ? 'speaking' : 'listening');
     } catch {
       startingRef.current = false;
       recognitionRef.current = null;
-      if (enabledRef.current && isNavigatingRef.current) {
+      needsGestureRef.current = true;
+      if (canListenNow()) {
         clearRestartTimer();
         restartTimerRef.current = window.setTimeout(() => {
           startRecognitionLoop();
         }, 1200);
       }
     }
-  }, [clearRestartTimer, stopRecognition]);
+  }, [canListenNow, clearRestartTimer, scheduleTranscriptClear, stopRecognition]);
 
-  // Keep mic completely paused whenever AI is speaking (echo prevention!)
+  // Keep barge-in command listener alive when AI starts/stops speaking
   useEffect(() => {
     const unsub = voiceNav.subscribeSpeaking((speaking) => {
       isSpeakingRef.current = speaking;
       setIsAiSpeaking(speaking);
       if (speaking) {
-        stopRecognition();
-        if (enabledRef.current && isNavigatingRef.current) {
+        if (enabledRef.current) {
           setState('speaking');
+          // Keep recognizer active in barge-in command-only mode if not already running
+          if (canListenNow() && !isThinkingRef.current && !recognitionRef.current) {
+            clearRestartTimer();
+            restartTimerRef.current = window.setTimeout(() => {
+              startRecognitionLoop();
+            }, 250);
+          }
         }
-      } else if (enabledRef.current && isNavigatingRef.current && copilotActiveRef.current && !isThinkingRef.current) {
+      } else if (canListenNow() && !isThinkingRef.current) {
+        setState('listening');
         clearRestartTimer();
         restartTimerRef.current = window.setTimeout(() => {
           startRecognitionLoop();
-        }, 380);
+        }, 250);
+      } else if (!enabledRef.current) {
+        setState(supported ? 'idle' : 'unsupported');
       }
     });
     return unsub;
-  }, [stopRecognition, clearRestartTimer, startRecognitionLoop]);
+  }, [canListenNow, clearRestartTimer, startRecognitionLoop, supported]);
 
-  // Reflect thinking state & resume listening once answer arrives
+  // Reflect thinking state & resume listening immediately once answer arrives
   useEffect(() => {
-    if (!enabled || !isNavigating || !copilotActive) return;
+    if (!enabled || !copilotActive) return;
+    if (!isNavigating && !allowOutsideNavigation) return;
     if (isThinking) {
       stopRecognition();
       setState('thinking');
@@ -266,24 +377,137 @@ export function useHandsFreeCopilot({
       clearRestartTimer();
       restartTimerRef.current = window.setTimeout(() => {
         startRecognitionLoop();
-      }, 320);
+      }, 240);
     }
-  }, [isThinking, isAiSpeaking, enabled, isNavigating, copilotActive, stopRecognition, clearRestartTimer, startRecognitionLoop]);
+  }, [
+    isThinking,
+    isAiSpeaking,
+    enabled,
+    isNavigating,
+    allowOutsideNavigation,
+    copilotActive,
+    stopRecognition,
+    clearRestartTimer,
+    startRecognitionLoop,
+  ]);
 
-  // Stop listening when navigation ends or copilot is paused
+  // Zero-touch auto-start: immediately listen whenever copilotActive + autoStart are on
   useEffect(() => {
-    if (!isNavigating || !copilotActive) {
+    if (!supported) return;
+    if (autoStart && copilotActive && !userPausedRef.current && (isNavigating || allowOutsideNavigation)) {
+      if (!enabledRef.current) {
+        setEnabled(true);
+        enabledRef.current = true;
+      }
+      if (!isThinkingRef.current && !recognitionRef.current) {
+        clearRestartTimer();
+        restartTimerRef.current = window.setTimeout(() => {
+          startRecognitionLoop();
+        }, 350);
+      }
+    } else if (!autoStart) {
+      userPausedRef.current = true;
+      stopRecognition();
+      setEnabled(false);
+      enabledRef.current = false;
+      setHeardTranscript('');
+      setState('idle');
+    }
+  }, [
+    autoStart,
+    copilotActive,
+    isNavigating,
+    allowOutsideNavigation,
+    supported,
+    clearRestartTimer,
+    startRecognitionLoop,
+    stopRecognition,
+  ]);
+
+  // Automatically clear userPaused when autoStart turns back ON
+  useEffect(() => {
+    if (autoStart) {
+      userPausedRef.current = false;
+    }
+  }, [autoStart]);
+
+  // Auto-arm audio keep-alive & speech recognition on the VERY first user gesture if browser blocked initial autoplay
+  useEffect(() => {
+    if (!supported) return;
+    const onFirstInteraction = () => {
+      if (!autoStartRef.current || userPausedRef.current || !copilotActiveRef.current) return;
+      if (deniedAttemptsRef.current >= 2) return;
+      void backgroundAudio.start();
+      if (!enabledRef.current) {
+        setEnabled(true);
+        enabledRef.current = true;
+      }
+      if (needsGestureRef.current || (!recognitionRef.current && !isThinkingRef.current)) {
+        needsGestureRef.current = false;
+        clearRestartTimer();
+        restartTimerRef.current = window.setTimeout(() => {
+          startRecognitionLoop();
+        }, 120);
+      }
+    };
+    window.addEventListener('pointerdown', onFirstInteraction, { passive: true, capture: true });
+    window.addEventListener('keydown', onFirstInteraction, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstInteraction, { capture: true });
+      window.removeEventListener('keydown', onFirstInteraction, { capture: true });
+    };
+  }, [supported, clearRestartTimer, startRecognitionLoop]);
+
+  // Resume listening automatically when returning to the app / waking screen
+  useEffect(() => {
+    const onVisibility = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        autoStartRef.current &&
+        !userPausedRef.current &&
+        copilotActiveRef.current &&
+        !isThinkingRef.current &&
+        !recognitionRef.current
+      ) {
+        deniedAttemptsRef.current = 0;
+        void backgroundAudio.start();
+        if (!enabledRef.current) {
+          setEnabled(true);
+          enabledRef.current = true;
+        }
+        clearRestartTimer();
+        restartTimerRef.current = window.setTimeout(() => {
+          startRecognitionLoop();
+        }, 250);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [clearRestartTimer, startRecognitionLoop]);
+
+  // Stop listening when copilot is paused (or navigation ends if outside listening disabled)
+  useEffect(() => {
+    if (!copilotActive || (!isNavigating && !allowOutsideNavigation)) {
       stopRecognition();
       setEnabled(false);
       enabledRef.current = false;
       setHeardTranscript('');
       setState(supported ? 'idle' : 'unsupported');
     }
-  }, [isNavigating, copilotActive, supported, stopRecognition]);
+  }, [isNavigating, allowOutsideNavigation, copilotActive, supported, stopRecognition]);
 
-  // Keep phone screen awake while navigating (Screen Wake Lock API)
+  // Keep audio session alive for screen-off navigation & voice replies
   useEffect(() => {
-    if (!isNavigating) {
+    if (isNavigating || enabled) {
+      void backgroundAudio.start();
+    } else {
+      backgroundAudio.stop();
+    }
+  }, [isNavigating, enabled]);
+
+  // Optional Screen Wake Lock while navigating
+  useEffect(() => {
+    if (!isNavigating || !keepScreenAwake) {
       if (wakeLockRef.current) {
         wakeLockRef.current.release().catch(() => {});
         wakeLockRef.current = null;
@@ -307,7 +531,7 @@ export function useHandsFreeCopilot({
     acquire();
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && isNavigatingRef.current) {
+      if (document.visibilityState === 'visible' && isNavigatingRef.current && keepScreenAwake) {
         acquire();
       }
     };
@@ -320,12 +544,13 @@ export function useHandsFreeCopilot({
         wakeLockRef.current = null;
       }
     };
-  }, [isNavigating]);
+  }, [isNavigating, keepScreenAwake]);
 
   // Cleanup on unmount
   useEffect(() => {
     return () => {
       stopRecognition();
+      backgroundAudio.stop();
       if (clearTranscriptTimerRef.current !== null) {
         window.clearTimeout(clearTranscriptTimerRef.current);
       }
@@ -337,10 +562,15 @@ export function useHandsFreeCopilot({
       setState('unsupported');
       return false;
     }
+    userPausedRef.current = false;
+    needsGestureRef.current = false;
+    deniedAttemptsRef.current = 0;
+    void backgroundAudio.start();
     setEnabled(true);
     enabledRef.current = true;
     if (isSpeakingRef.current) {
       setState('speaking');
+      startRecognitionLoop();
     } else if (isThinkingRef.current) {
       setState('thinking');
     } else {
@@ -350,20 +580,50 @@ export function useHandsFreeCopilot({
   }, [supported, startRecognitionLoop]);
 
   const stop = useCallback(() => {
+    userPausedRef.current = true;
     setEnabled(false);
     enabledRef.current = false;
     stopRecognition();
     setHeardTranscript('');
     setState(supported ? 'idle' : 'unsupported');
+    if (!isNavigatingRef.current) {
+      backgroundAudio.stop();
+    }
   }, [supported, stopRecognition]);
 
+  /** Immediately silences the AI and keeps the mic open so the driver can interrupt anytime. */
+  const interruptSpeech = useCallback(
+    (resumeListening = true) => {
+      voiceNav.stop();
+      isSpeakingRef.current = false;
+      setIsAiSpeaking(false);
+      if (resumeListening && supported && copilotActiveRef.current) {
+        userPausedRef.current = false;
+        setEnabled(true);
+        enabledRef.current = true;
+        void backgroundAudio.start();
+        clearRestartTimer();
+        restartTimerRef.current = window.setTimeout(() => {
+          startRecognitionLoop();
+        }, 180);
+      } else {
+        setState(supported ? 'idle' : 'unsupported');
+      }
+    },
+    [supported, clearRestartTimer, startRecognitionLoop]
+  );
+
   const toggle = useCallback(() => {
+    if (isSpeakingRef.current) {
+      interruptSpeech(true);
+      return true;
+    }
     if (enabledRef.current) {
       stop();
       return false;
     }
     return start();
-  }, [start, stop]);
+  }, [start, stop, interruptSpeech]);
 
   return {
     supported,
@@ -374,5 +634,6 @@ export function useHandsFreeCopilot({
     start,
     stop,
     toggle,
+    interruptSpeech,
   };
 }

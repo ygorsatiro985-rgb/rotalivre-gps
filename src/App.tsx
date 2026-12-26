@@ -17,8 +17,13 @@ import {
   Fuel,
   History,
   Home,
+  Info,
   Layers,
+  LogIn,
+  LogOut,
   MapPin,
+  Mic,
+  MicOff,
   Moon,
   Navigation,
   Pause,
@@ -31,14 +36,28 @@ import {
   Sun,
   ThumbsUp,
   Trash2,
+  User as UserIcon,
+  VolumeX,
   Check,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { NavigationMap } from './components/NavigationMap';
 import { NavigationHUD } from './components/NavigationHUD';
 import { ReportModal } from './components/ReportModal';
 import { OfflinePanel } from './components/OfflinePanel';
 import { AICopilotPanel, type CopilotMessage } from './components/AICopilotPanel';
+import { LoginScreen } from './components/LoginScreen';
+import {
+  auth,
+  clearTripsCloud,
+  deleteFavoriteCloud,
+  ensureAndLoadDriverCloudData,
+  saveFavoriteCloud,
+  saveTripCloud,
+  syncDriverPreferencesCloud,
+  testConnection,
+} from './lib/firebase';
 import {
   ALL_SEED_POIS,
   CITY_BOUNDARIES,
@@ -69,16 +88,22 @@ import {
   clearTileCache,
   deleteOfflineRegion,
   downloadTilesForBounds,
+  downloadTilesForRoute,
+  findMatchingSavedRoute,
   getAllOfflineRegions,
+  getAllSavedRoutes,
   getCachedSnapshot,
   getPendingReports,
   getStorageEstimateMb,
+  pruneAutoCacheRegions,
   queuePendingReport,
   removePendingReport,
   saveCachedSnapshot,
   saveOfflineRegion,
+  saveOfflineRoute,
 } from './lib/offlineDb';
 import { voiceNav } from './lib/voice';
+import { backgroundAudio } from './lib/backgroundAudio';
 import { alertAudio, showLocalNotification } from './lib/alertAudio';
 import { runOfflineCopilot } from './lib/offlineAI';
 import {
@@ -87,7 +112,18 @@ import {
   buildOfflineAccidentBriefing,
 } from './lib/accidentAI';
 import { apiFetch } from './lib/api';
+import type { MapStyleId } from './lib/mapTiles';
 import { VEHICLE_OPTIONS, getVehicleDataUri } from './lib/vehicleIcons';
+import {
+  getEnforcementSvg,
+  getIncidentIconSvg,
+  getPolicePostSvg,
+  getRoadFeatureSvg,
+  getSpeedCameraSvg,
+  getTrafficBadgeSvg,
+  getTrafficSignalSvg,
+  svgToDataUri,
+} from './lib/mapIcons';
 import type {
   AccidentRiskAssessment,
   ActiveTab,
@@ -102,6 +138,7 @@ import type {
   LatLng,
   LayerVisibility,
   LiveAlertScanResult,
+  MapLabelItem,
   NavigationSettings,
   NearbyCategory,
   OfflineRegionPack,
@@ -129,6 +166,10 @@ const TRIP_HISTORY_KEY = 'rotalivre_trip_history_v1';
 const LIVE_SCAN_CACHE_KEY = 'rotalivre_live_scan_v1';
 const ROAD_FEATURES_CACHE_KEY = 'rotalivre_road_features_v1';
 const VEHICLE_TYPE_KEY = 'rotalivre_vehicle_type_v1';
+const MAP_STYLE_KEY = 'rotalivre_map_style_v1';
+const MAP_LABELS_CACHE_KEY = 'rotalivre_map_labels_v1';
+const GUEST_MODE_KEY = 'rotalivre_guest_mode_v1';
+const SEARCH_CACHE_KEY = 'rotalivre_search_cache_v1';
 
 interface StoredGpsFix {
   lat: number;
@@ -159,6 +200,7 @@ const NEARBY_CATEGORIES: Array<{ id: NearbyCategory; label: string }> = [
 const DEFAULT_SETTINGS: NavigationSettings = {
   voiceEnabled: true,
   copilotActive: true,
+  alwaysListen: true,
   soundAlertsEnabled: true,
   localNotificationsEnabled: false,
   cameraAlertDistanceM: 400,
@@ -301,6 +343,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('explorar');
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
 
+  // Firebase Auth state (login screen gate + optional local/offline guest mode)
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [guestMode, setGuestMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(GUEST_MODE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const cloudHydratedUidRef = useRef<string | null>(null);
+  const skipNextPrefSyncRef = useRef(false);
+
   // Map & real-time GPS position state
   const [mapCenter, setMapCenter] = useState<LatLng>(initialCoords);
   const [mapZoom, setMapZoom] = useState(initialGps ? 15 : 5);
@@ -327,6 +382,8 @@ export default function App() {
     traffic: true,
     cameras: true,
     signals: true,
+    police: true,
+    enforcement: true,
     roadFeatures: true,
     incidents: true,
     riskAreas: true,
@@ -355,7 +412,18 @@ export default function App() {
   const [downloadingRegionId, setDownloadingRegionId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<{ done: number; total: number } | null>(null);
   const [storageStats, setStorageStats] = useState({ usedMb: 0, tileCount: 0 });
+  const [savedRoutesCount, setSavedRoutesCount] = useState(0);
   const [pendingReports, setPendingReports] = useState<IncidentReport[]>([]);
+  const autoCachedCellsRef = useRef<Set<string>>(new Set());
+  const [cachedSearchPlaces, setCachedSearchPlaces] = useState<SearchPlace[]>(() => {
+    try {
+      const raw = localStorage.getItem(SEARCH_CACHE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? (parsed as SearchPlace[]) : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -444,6 +512,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [mapClickMode, setMapClickMode] = useState<'none' | 'destination' | 'report'>('none');
   const [showLayerMenu, setShowLayerMenu] = useState(false);
+  const [showLegendMenu, setShowLegendMenu] = useState(false);
   const [showVehicleMenu, setShowVehicleMenu] = useState(false);
   const [vehicleType, setVehicleType] = useState<VehicleIconType>(() => {
     try {
@@ -455,6 +524,23 @@ export default function App() {
       // Ignore
     }
     return 'carro';
+  });
+  const [mapStyle, setMapStyle] = useState<MapStyleId>(() => {
+    try {
+      const saved = localStorage.getItem(MAP_STYLE_KEY);
+      if (saved === 'detalhado' || saved === 'voyager' || saved === 'noturno') return saved;
+    } catch {
+      // Ignore
+    }
+    return 'voyager';
+  });
+  const [mapLabels, setMapLabels] = useState<MapLabelItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(MAP_LABELS_CACHE_KEY);
+      return raw ? (JSON.parse(raw) as MapLabelItem[]) : [];
+    } catch {
+      return [];
+    }
   });
   const prevRealGpsRef = useRef<LatLng | null>(null);
   const [alertFilter, setAlertFilter] = useState<'todos' | IncidentCategory>('todos');
@@ -496,6 +582,114 @@ export default function App() {
   useEffect(() => {
     hasGpsFixRef.current = hasGpsFix;
   }, [hasGpsFix]);
+
+  // Firebase startup connection test & Auth listener
+  useEffect(() => {
+    void testConnection();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (user) {
+        setGuestMode(false);
+        try {
+          localStorage.removeItem(GUEST_MODE_KEY);
+        } catch {
+          // Ignore
+        }
+      } else {
+        cloudHydratedUidRef.current = null;
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Load driver cloud profile, favorites & trip history once on login
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    if (cloudHydratedUidRef.current === authUser.uid) return;
+    cloudHydratedUidRef.current = authUser.uid;
+    let cancelled = false;
+    ensureAndLoadDriverCloudData(authUser, { vehicleType, fuelSettings })
+      .then((cloud) => {
+        if (cancelled) return;
+        skipNextPrefSyncRef.current = true;
+        if (cloud.vehicleType) {
+          setVehicleType(cloud.vehicleType);
+        }
+        if (cloud.fuelSettings) {
+          setFuelSettings(cloud.fuelSettings);
+        }
+        if (cloud.favorites.casa || cloud.favorites.trabalho) {
+          setFavorites((prev) => ({
+            casa: cloud.favorites.casa ?? prev.casa,
+            trabalho: cloud.favorites.trabalho ?? prev.trabalho,
+          }));
+        }
+        if (cloud.trips.length > 0) {
+          setTripHistory((prev) => {
+            const byId = new Map<string, TripHistoryItem>();
+            for (const t of cloud.trips) byId.set(t.id, t);
+            for (const t of prev) if (!byId.has(t.id)) byId.set(t.id, t);
+            return Array.from(byId.values())
+              .sort((a, b) => (a.finishedAt < b.finishedAt ? 1 : -1))
+              .slice(0, 30);
+          });
+        }
+      })
+      .catch(() => {
+        // Error already logged cleanly via handleFirestoreError
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, authUser?.uid]);
+
+  // Debounced sync of vehicle & fuel preferences when signed in
+  useEffect(() => {
+    if (!authUser || cloudHydratedUidRef.current !== authUser.uid) return;
+    if (skipNextPrefSyncRef.current) {
+      skipNextPrefSyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      syncDriverPreferencesCloud(authUser, vehicleType, fuelSettings).catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [authUser, vehicleType, fuelSettings.kmPerLiter, fuelSettings.pricePerLiter]);
+
+  const handleSkipToLocal = useCallback(() => {
+    setGuestMode(true);
+    try {
+      localStorage.setItem(GUEST_MODE_KEY, 'true');
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleOpenLogin = useCallback(() => {
+    setGuestMode(false);
+    try {
+      localStorage.removeItem(GUEST_MODE_KEY);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOut(auth);
+      setGuestMode(false);
+      try {
+        localStorage.removeItem(GUEST_MODE_KEY);
+      } catch {
+        // Ignore
+      }
+      showToast('Você saiu da sua conta.');
+    } catch {
+      showToast('Não foi possível sair agora. Tente novamente.');
+    }
+  }, [showToast]);
 
   // Persist driver essentials in localStorage
   useEffect(() => {
@@ -552,18 +746,43 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...partial }));
   }, []);
 
+  const handleSelectMapStyle = useCallback(
+    (style: MapStyleId) => {
+      setMapStyle(style);
+      try {
+        localStorage.setItem(MAP_STYLE_KEY, style);
+      } catch {
+        // Ignore
+      }
+      if (style === 'noturno' && !settings.darkMode) {
+        updateSettings({ darkMode: true });
+      } else if (style !== 'noturno' && settings.darkMode) {
+        updateSettings({ darkMode: false });
+      }
+      const names: Record<MapStyleId, string> = {
+        detalhado: 'Ruas detalhadas (cidades, bairros e avenidas)',
+        voyager: 'CARTO Voyager (com rótulos)',
+        noturno: 'Modo noturno',
+      };
+      showToast(`Mapa: ${names[style]}.`);
+    },
+    [settings.darkMode, updateSettings, showToast]
+  );
+
   // Load offline DB on mount
   useEffect(() => {
     (async () => {
-      const [regions, snapshot, pending, stats] = await Promise.all([
+      const [regions, snapshot, pending, stats, savedRoutes] = await Promise.all([
         getAllOfflineRegions(),
         getCachedSnapshot(),
         getPendingReports(),
         getStorageEstimateMb(),
+        getAllSavedRoutes(),
       ]);
       setDownloadedRegions(regions);
       setPendingReports(pending);
       setStorageStats(stats);
+      setSavedRoutesCount(savedRoutes.length);
 
       if (snapshot) {
         if (snapshot.traffic?.length) {
@@ -612,6 +831,40 @@ export default function App() {
     return Array.from(map.values());
   }, [roadFeatures, downloadedRegions]);
 
+  const featureCounts = useMemo(() => {
+    let police = 0;
+    let enforcement = 0;
+    let others = 0;
+    for (const rf of mergedRoadFeatures) {
+      if (rf.type === 'policia') police += 1;
+      else if (rf.type === 'fiscalizacao') enforcement += 1;
+      else others += 1;
+    }
+    return { police, enforcement, others };
+  }, [mergedRoadFeatures]);
+
+  const legendIcons = useMemo(
+    () => ({
+      trafficLight: svgToDataUri(getTrafficBadgeSvg('leve', 24)),
+      trafficModerate: svgToDataUri(getTrafficBadgeSvg('moderado', 24)),
+      trafficHeavy: svgToDataUri(getTrafficBadgeSvg('intenso', 24)),
+      trafficStopped: svgToDataUri(getTrafficBadgeSvg('parado', 24)),
+      blitz: svgToDataUri(getIncidentIconSvg('blitz', 26)),
+      signal: svgToDataUri(getTrafficSignalSvg(18, 26)),
+      camera: svgToDataUri(getSpeedCameraSvg(60, true, 26)),
+      cameraGeneric: svgToDataUri(getSpeedCameraSvg(null, false, 26)),
+      enforcement: svgToDataUri(getEnforcementSvg(26)),
+      police: svgToDataUri(getPolicePostSvg(26)),
+      accident: svgToDataUri(getIncidentIconSvg('acidente', 24)),
+      pothole: svgToDataUri(getIncidentIconSvg('buraco', 24)),
+      closure: svgToDataUri(getIncidentIconSvg('interdicao', 24)),
+      toll: svgToDataUri(getRoadFeatureSvg('pedagio', 24)),
+      bump: svgToDataUri(getRoadFeatureSvg('lombada', 24)),
+      stop: svgToDataUri(getRoadFeatureSvg('pare', 24)),
+    }),
+    []
+  );
+
   const mergedCities = useMemo(() => {
     const map = new Map<string, CityBoundary>();
     for (const c of cities) map.set(c.id, c);
@@ -626,17 +879,18 @@ export default function App() {
     for (const r of downloadedRegions) {
       for (const p of r.pois) map.set(p.id, p);
     }
+    for (const p of cachedSearchPlaces) {
+      map.set(p.id, p);
+    }
     for (const p of nearbyPlaces) {
       map.set(p.id, p);
     }
     // Always keep curated seed POIs searchable locally as baseline
-    if (map.size === 0 || downloadedRegions.length === 0) {
-      for (const p of ALL_SEED_POIS) {
-        if (!map.has(p.id)) map.set(p.id, p);
-      }
+    for (const p of ALL_SEED_POIS) {
+      if (!map.has(p.id)) map.set(p.id, p);
     }
     return Array.from(map.values());
-  }, [downloadedRegions, nearbyPlaces]);
+  }, [downloadedRegions, cachedSearchPlaces, nearbyPlaces]);
 
   const activeIncidents = useMemo(() => {
     const combined = [...pendingReports, ...incidents];
@@ -650,6 +904,28 @@ export default function App() {
       .sort((a, b) => haversineDistanceM(driverLocation, a) - haversineDistanceM(driverLocation, b));
   }, [incidents, pendingReports, driverLocation.lat.toFixed(3), driverLocation.lng.toFixed(3)]);
 
+  // Keep latest live datasets in a ref so partial fetch failures never wipe the offline snapshot
+  const liveDataRef = useRef({
+    traffic,
+    trafficUpdatedAt,
+    incidents,
+    incidentsUpdatedAt,
+    riskAreas,
+    cities,
+    cameras,
+    signals,
+  });
+  liveDataRef.current = {
+    traffic,
+    trafficUpdatedAt,
+    incidents,
+    incidentsUpdatedAt,
+    riskAreas,
+    cities,
+    cameras,
+    signals,
+  };
+
   // Fetch live traffic, incidents, risk areas, cities & cameras when online
   const refreshLiveData = useCallback(async () => {
     if (isEffectivelyOffline) return;
@@ -662,14 +938,15 @@ export default function App() {
         apiFetch('/api/cameras-signals'),
       ]);
 
-      let nextTraffic = traffic;
-      let nextTrafficAt = trafficUpdatedAt;
-      let nextIncidents = incidents;
-      let nextIncAt = incidentsUpdatedAt;
-      let nextRisk = riskAreas;
-      let nextCities = cities;
-      let nextCams = cameras;
-      let nextSigs = signals;
+      const snap = liveDataRef.current;
+      let nextTraffic = snap.traffic;
+      let nextTrafficAt = snap.trafficUpdatedAt;
+      let nextIncidents = snap.incidents;
+      let nextIncAt = snap.incidentsUpdatedAt;
+      let nextRisk = snap.riskAreas;
+      let nextCities = snap.cities;
+      let nextCams = snap.cameras;
+      let nextSigs = snap.signals;
 
       if (trafRes.ok) {
         const d = await trafRes.json();
@@ -798,29 +1075,62 @@ export default function App() {
             setRoadFeatures((prev) => {
               const map = new Map(prev.map((x) => [x.id, x]));
               for (const rf of data.roadFeatures) map.set(rf.id, rf);
-              const next = Array.from(map.values()).slice(-600);
-              try {
-                localStorage.setItem(ROAD_FEATURES_CACHE_KEY, JSON.stringify(next));
-              } catch {
-                // Storage full — ignore
-              }
-              return next;
+              return Array.from(map.values()).slice(-600);
             });
           }
+        })
+        .catch(() => {});
+
+      apiFetch(
+        `/api/osm/labels?south=${bounds.south}&west=${bounds.west}&north=${bounds.north}&east=${bounds.east}`
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !Array.isArray(data.labels) || data.labels.length === 0) return;
+          setMapLabels((prev) => {
+            const map = new Map(prev.map((x) => [x.id, x]));
+            for (const lbl of data.labels as MapLabelItem[]) map.set(lbl.id, lbl);
+            return Array.from(map.values()).slice(-400);
+          });
         })
         .catch(() => {});
     },
     []
   );
 
-  // Automatically load signals, radars & road features around the driver's real GPS fix
+  // Persist road features & map labels asynchronously (debounced, outside React state updaters)
+  useEffect(() => {
+    if (roadFeatures.length === 0) return;
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem(ROAD_FEATURES_CACHE_KEY, JSON.stringify(roadFeatures.slice(-450)));
+      } catch {
+        // Storage full — ignore
+      }
+    }, 1200);
+    return () => window.clearTimeout(t);
+  }, [roadFeatures]);
+
+  useEffect(() => {
+    if (mapLabels.length === 0) return;
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem(MAP_LABELS_CACHE_KEY, JSON.stringify(mapLabels.slice(-300)));
+      } catch {
+        // Storage full — ignore
+      }
+    }, 1200);
+    return () => window.clearTimeout(t);
+  }, [mapLabels]);
+
+  // Automatically load signals, radars, road features & city/neighborhood/highway labels around GPS
   const lastGpsOsmKeyRef = useRef<string>('');
   useEffect(() => {
     if (!hasGpsFix || isEffectivelyOffline) return;
     const key = `${driverLocation.lat.toFixed(2)},${driverLocation.lng.toFixed(2)}`;
     if (lastGpsOsmKeyRef.current === key) return;
     lastGpsOsmKeyRef.current = key;
-    const d = 0.055; // ~6 km radius around driver
+    const d = 0.065; // ~7 km radius around driver
     fetchOsmFeaturesForBounds({
       south: driverLocation.lat - d,
       west: driverLocation.lng - d,
@@ -828,6 +1138,74 @@ export default function App() {
       east: driverLocation.lng + d,
     });
   }, [hasGpsFix, driverLocation.lat, driverLocation.lng, isEffectivelyOffline, fetchOsmFeaturesForBounds]);
+
+  // Automatic zero-download background offline caching around driver GPS (tiles + local OSM road graph)
+  useEffect(() => {
+    if (!hasGpsFix || isEffectivelyOffline) return;
+    const cellLat = Math.round(driverLocation.lat / 0.04) * 0.04;
+    const cellLng = Math.round(driverLocation.lng / 0.04) * 0.04;
+    const cellKey = `${cellLat.toFixed(2)},${cellLng.toFixed(2)}`;
+    if (autoCachedCellsRef.current.has(cellKey)) return;
+    autoCachedCellsRef.current.add(cellKey);
+
+    const timer = window.setTimeout(async () => {
+      const halfSpan = 0.032; // ~3.5 km radius around current position
+      const bounds = {
+        south: driverLocation.lat - halfSpan,
+        west: driverLocation.lng - halfSpan,
+        north: driverLocation.lat + halfSpan,
+        east: driverLocation.lng + halfSpan,
+      };
+      try {
+        // 1. Silently cache map tiles around current position (zoom 12–14)
+        const tilesCached = await downloadTilesForBounds(
+          bounds,
+          [12, 14],
+          36,
+          undefined,
+          mapStyle
+        );
+
+        // 2. Silently cache real local street graph for zero-download offline routing & street names
+        const res = await apiFetch(
+          `/api/osm/region-pack?south=${bounds.south}&west=${bounds.west}&north=${bounds.north}&east=${bounds.east}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const detected = detectCity(data.center ?? driverLocation, mergedCities);
+          const autoPack: OfflineRegionPack = {
+            id: `auto-${cellKey}`,
+            name: detected ? `Cache automático · ${detected.name}` : `Cache automático (${cellKey})`,
+            state: detected?.state ?? 'BR',
+            description: 'Ruas e pontos salvos automaticamente enquanto você usa o app online.',
+            bounds: data.bounds ?? bounds,
+            center: data.center ?? { lat: driverLocation.lat, lng: driverLocation.lng },
+            zoomRange: [12, 14],
+            estimatedMb: Number((0.2 + tilesCached * 0.025).toFixed(1)),
+            downloadedAt: new Date().toISOString(),
+            tilesCached,
+            source: 'auto-cache',
+            nodes: data.nodes ?? [],
+            edges: data.edges ?? [],
+            pois: data.pois ?? [],
+            cameras: data.cameras ?? [],
+            signals: data.signals ?? [],
+            roadFeatures: data.roadFeatures ?? [],
+            cities: detected ? [detected] : [],
+          };
+          await saveOfflineRegion(autoPack);
+          await pruneAutoCacheRegions(6);
+          setDownloadedRegions(await getAllOfflineRegions());
+        }
+        setStorageStats(await getStorageEstimateMb());
+      } catch {
+        // Allow retry if the driver revisits this cell later
+        autoCachedCellsRef.current.delete(cellKey);
+      }
+    }, 2800);
+
+    return () => window.clearTimeout(timer);
+  }, [hasGpsFix, driverLocation.lat, driverLocation.lng, isEffectivelyOffline, mapStyle, mergedCities]);
 
   const handleMapMove = useCallback(
     (
@@ -839,7 +1217,7 @@ export default function App() {
       setMapZoom(z);
       mapBoundsRef.current = bounds;
 
-      if (isEffectivelyOffline || z < 12) return;
+      if (isEffectivelyOffline || z < 11) return;
       const jumpedFar = lastOsmCenterRef.current
         ? haversineDistanceM(lastOsmCenterRef.current, c) > 3500
         : true;
@@ -881,8 +1259,23 @@ export default function App() {
         const res = await apiFetch(`/api/search?q=${encodeURIComponent(q)}`);
         if (res.ok) {
           const data = await res.json();
-          setSearchResults(data.results ?? localMatches);
+          const fetched: SearchPlace[] = data.results ?? localMatches;
+          setSearchResults(fetched);
           setSearchSource(data.source ?? 'nominatim');
+          if (fetched.length > 0) {
+            setCachedSearchPlaces((prev) => {
+              const map = new Map<string, SearchPlace>();
+              for (const p of fetched) map.set(p.id, p);
+              for (const p of prev) if (!map.has(p.id)) map.set(p.id, p);
+              const merged = Array.from(map.values()).slice(0, 60);
+              try {
+                localStorage.setItem(SEARCH_CACHE_KEY, JSON.stringify(merged));
+              } catch {
+                // Ignore quota errors
+              }
+              return merged;
+            });
+          }
         } else {
           setSearchResults(localMatches);
           setSearchSource('local');
@@ -1189,28 +1582,50 @@ export default function App() {
                 if (!isRecalc) {
                   setFitBoundsTarget({ bounds: enriched[0].geometry, ts: Date.now() });
                 }
+                // Silently save route & corridor tiles so navigating offline works seamlessly!
+                const routeId = `${fromPt.lat.toFixed(3)},${fromPt.lng.toFixed(3)}->${toPt.lat.toFixed(3)},${toPt.lng.toFixed(3)}`;
+                saveOfflineRoute({
+                  id: routeId,
+                  origin: fromPt,
+                  destination: toPt,
+                  destinationLabel: destinationLabel || 'Destino recente',
+                  routes: enriched,
+                  savedAt: new Date().toISOString(),
+                })
+                  .then(() => getAllSavedRoutes())
+                  .then((all) => setSavedRoutesCount(all.length))
+                  .catch(() => {});
+                downloadTilesForRoute(enriched[0].geometry, [13, 14], 52, mapStyle)
+                  .then(() => getStorageEstimateMb())
+                  .then((st) => setStorageStats(st))
+                  .catch(() => {});
                 return enriched[0];
               }
             }
           } catch {
-            // Fall through to offline graph router
+            // Fall through to saved route cache & offline A* road graph
           }
         }
 
-        // REAL offline A* / Dijkstra calculation over downloaded road graphs (plus curated baseline if none downloaded yet only when online fallback)
-        const poolRegions =
-          downloadedRegions.length > 0
-            ? downloadedRegions
-            : !isEffectivelyOffline
-            ? availableRegions
-            : [];
-
-        if (poolRegions.length === 0) {
-          setRouteError(
-            'Nenhuma região offline baixada. Baixe uma região na aba Offline enquanto estiver conectado para calcular rotas em modo avião.'
+        // 1. Check automatically saved routes first (exact full-geometry OSRM route, zero download required!)
+        const savedMatch = await findMatchingSavedRoute(fromPt, toPt, 1500);
+        if (savedMatch && savedMatch.routes.length > 0) {
+          const restored = savedMatch.routes.map((r) =>
+            enrichRouteMetadata(r, mergedCameras, mergedSignals, riskAreas, mergedCities)
           );
-          return null;
+          setRoutes(restored);
+          setSelectedRouteId(restored[0].id);
+          if (!isRecalc) {
+            setFitBoundsTarget({ bounds: restored[0].geometry, ts: Date.now() });
+          }
+          if (isEffectivelyOffline) {
+            showToast('Rota carregada automaticamente do cache offline.');
+          }
+          return restored[0];
         }
+
+        // 2. REAL offline A* / Dijkstra calculation over downloaded + auto-cached + built-in road graphs
+        const poolRegions = [...downloadedRegions, ...availableRegions];
 
         const allNodes = poolRegions.flatMap((r) => r.nodes);
         const allEdges = poolRegions.flatMap((r) => r.edges);
@@ -1221,12 +1636,12 @@ export default function App() {
           allEdges,
           settings.avoidRiskAreas,
           riskAreas,
-          isEffectivelyOffline ? 'Rota offline (grafo baixado)' : 'Rota local (fallback)'
+          isEffectivelyOffline ? 'Rota offline (cache automático)' : 'Rota local (fallback)'
         );
 
         if (!offlineRoute) {
           setRouteError(
-            'Origem ou destino está fora das regiões offline baixadas. Baixe essa área na aba Offline para rotear sem internet.'
+            'Esta área ainda não foi visitada online. Abra o app conectado por alguns segundos ou calcule a rota antes de sair de cobertura.'
           );
           return null;
         }
@@ -1258,6 +1673,9 @@ export default function App() {
       riskAreas,
       mergedCities,
       settings.avoidRiskAreas,
+      destinationLabel,
+      mapStyle,
+      showToast,
     ]
   );
 
@@ -1374,19 +1792,54 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [hasGpsFix, isEffectivelyOffline, currentStreet?.city, currentCity, runLiveAccidentScan]);
 
+  // Fresh refs for driver monitoring so alerts & off-route recalc never read stale state
+  const monitorRefs = useRef({
+    mergedCities,
+    mergedCameras,
+    mergedSignals,
+    riskAreas,
+    activeIncidents,
+    selectedRoute,
+    destination,
+    driverSpeedKmh,
+    driverHeading,
+    recalculating,
+    currentStreet,
+    calculateRoute,
+    announceCityTransition,
+    localNotificationsEnabled: settings.localNotificationsEnabled,
+  });
+  monitorRefs.current = {
+    mergedCities,
+    mergedCameras,
+    mergedSignals,
+    riskAreas,
+    activeIncidents,
+    selectedRoute,
+    destination,
+    driverSpeedKmh,
+    driverHeading,
+    recalculating,
+    currentStreet,
+    calculateRoute,
+    announceCityTransition,
+    localNotificationsEnabled: settings.localNotificationsEnabled,
+  };
+
   // Monitor driver location for city entry/exit, cameras, hazards, risk areas & speed limit
   useEffect(() => {
-    const cityObj = detectCity(driverLocation, mergedCities);
+    const m = monitorRefs.current;
+    const cityObj = detectCity(driverLocation, m.mergedCities);
     const cityName = cityObj?.name ?? null;
     if (cityName) {
       setCurrentCity(cityName);
-      announceCityTransition(cityName);
-    } else if (currentStreet?.source !== 'nominatim-live') {
+      m.announceCityTransition(cityName);
+    } else if (m.currentStreet?.source !== 'nominatim-live') {
       setCurrentCity(null);
     }
 
     // Risk area check (works 100% offline from cached polygons!)
-    const inRisks = detectRiskAreasAtPoint(driverLocation, riskAreas);
+    const inRisks = detectRiskAreasAtPoint(driverLocation, m.riskAreas);
     const topRisk = inRisks[0] ?? null;
     setActiveRiskArea(topRisk);
     if (topRisk && (isNavigating || liveTracking) && settings.announceRiskAreas && settings.copilotActive) {
@@ -1396,7 +1849,7 @@ export default function App() {
         `risk-${topRisk.id}`,
         90000
       );
-      if (settings.localNotificationsEnabled) {
+      if (m.localNotificationsEnabled) {
         showLocalNotification(
           'Área de atenção histórica',
           `${topRisk.name} · Ref.: ${topRisk.referenceDate}`,
@@ -1407,7 +1860,7 @@ export default function App() {
 
     // Nearest camera within advance alert distance (offline audio + voice + notification!)
     let closestCam: { camera: SpeedCamera; distanceM: number } | null = null;
-    for (const cam of mergedCameras) {
+    for (const cam of m.mergedCameras) {
       const d = haversineDistanceM(driverLocation, cam);
       if (d <= settings.cameraAlertDistanceM && (!closestCam || d < closestCam.distanceM)) {
         closestCam = { camera: cam, distanceM: d };
@@ -1425,7 +1878,7 @@ export default function App() {
         const isOverSpeed =
           closestCam.camera.reliableLimit &&
           closestCam.camera.maxSpeedKmh !== null &&
-          driverSpeedKmh > closestCam.camera.maxSpeedKmh + 3;
+          m.driverSpeedKmh > closestCam.camera.maxSpeedKmh + 3;
         alertAudio.play(
           isOverSpeed ? 'overspeed' : 'radar',
           `cam-${closestCam.camera.id}`,
@@ -1443,7 +1896,7 @@ export default function App() {
           `cam-${closestCam.camera.id}`,
           45000
         );
-        if (settings.localNotificationsEnabled) {
+        if (m.localNotificationsEnabled) {
           showLocalNotification(
             isOverSpeed ? 'Acima do limite — Radar à frente' : 'Radar à frente',
             `${closestCam.camera.name} · ${distRound} m`,
@@ -1451,14 +1904,13 @@ export default function App() {
           );
         }
       }
-    } else if (selectedRoute && isNavigating) {
-      // Fall back to step speed limit if known
-      const nearestStep = selectedRoute.steps.reduce(
+    } else if (m.selectedRoute && isNavigating) {
+      const nearestStep = m.selectedRoute.steps.reduce(
         (best, s) => {
           const d = haversineDistanceM(driverLocation, s.location);
           return d < best.d ? { s, d } : best;
         },
-        { s: selectedRoute.steps[0], d: Infinity }
+        { s: m.selectedRoute.steps[0], d: Infinity }
       );
       if (nearestStep?.s?.speedLimitKmh) {
         setActiveSpeedLimit({
@@ -1473,10 +1925,10 @@ export default function App() {
     // 100% Offline AI Accident Monitor (heading cone + speed-adaptive distance + route-polyline scoring)
     const assessments = analyzeAccidentRisksOffline({
       driverLocation,
-      driverHeadingDeg: driverHeading,
-      speedKmh: driverSpeedKmh,
-      incidents: activeIncidents,
-      activeRoute: selectedRoute,
+      driverHeadingDeg: m.driverHeading,
+      speedKmh: m.driverSpeedKmh,
+      incidents: m.activeIncidents,
+      activeRoute: m.selectedRoute,
     });
     const topAssessment = assessments[0] ?? null;
     setActiveAccidentRisk(topAssessment);
@@ -1498,7 +1950,7 @@ export default function App() {
         cooldownMs,
         topAssessment.riskLevel === 'critico'
       );
-      if (settings.localNotificationsEnabled) {
+      if (m.localNotificationsEnabled) {
         showLocalNotification(
           topAssessment.riskLevel === 'critico' ? `ALERTA CRÍTICO: ${label}` : label,
           `${topAssessment.incident.title} · ${distRound} m · ${topAssessment.shortAdvice}`,
@@ -1509,7 +1961,7 @@ export default function App() {
 
     // Optional traffic signal voice alert
     if ((isNavigating || liveTracking) && settings.announceTrafficSignals && settings.copilotActive) {
-      for (const sig of mergedSignals) {
+      for (const sig of m.mergedSignals) {
         const d = haversineDistanceM(driverLocation, sig);
         if (d <= 180) {
           alertAudio.play('info', `sig-${sig.id}`, 35000);
@@ -1520,15 +1972,15 @@ export default function App() {
     }
 
     // Automatic off-route recalculation check during real GPS navigation
-    if (isNavigating && !isSimulating && selectedRoute && destination) {
-      const off = distanceToPolylineM(driverLocation, selectedRoute.geometry);
+    if (isNavigating && !isSimulating && m.selectedRoute && m.destination) {
+      const off = distanceToPolylineM(driverLocation, m.selectedRoute.geometry);
       if (off.distanceM > 55) {
         offRouteCountRef.current += 1;
-        if (offRouteCountRef.current >= 2 && !recalculating) {
+        if (offRouteCountRef.current >= 2 && !m.recalculating) {
           offRouteCountRef.current = 0;
           voiceNav.speak('Você saiu da rota. Recalculando.', 'recalc', 15000, true);
           showToast('Recalculando rota automaticamente...');
-          calculateRoute(driverLocation, destination, true);
+          void m.calculateRoute(driverLocation, m.destination, true);
         }
       } else {
         offRouteCountRef.current = 0;
@@ -1545,6 +1997,7 @@ export default function App() {
     settings.announceRiskAreas,
     settings.announceTrafficSignals,
     settings.cameraAlertDistanceM,
+    showToast,
   ]);
 
   // Determine current maneuver step & remaining stats
@@ -1617,8 +2070,11 @@ export default function App() {
         source: route.source,
       };
       setTripHistory((prev) => [item, ...prev].slice(0, 30));
+      if (authUser && !isEffectivelyOffline) {
+        saveTripCloud(authUser, item).catch(() => {});
+      }
     },
-    [originLabel, fuelSettings]
+    [originLabel, fuelSettings, authUser, isEffectivelyOffline]
   );
 
   // Simulation playback loop (real movement along the calculated route polyline!)
@@ -1813,8 +2269,10 @@ export default function App() {
     [applyRealGpsPosition, handleGpsError]
   );
 
-  // Auto-start real GPS on open + re-lock automatically when user grants permission
+  // Auto-start real GPS once the driver enters the map (signed in or local mode)
+  const hasEnteredApp = authReady && (Boolean(authUser) || guestMode);
   useEffect(() => {
+    if (!hasEnteredApp) return;
     startAutoGpsWatch(false, false);
     let permStatus: PermissionStatus | null = null;
     const onPermChange = () => {
@@ -1839,7 +2297,7 @@ export default function App() {
         permStatus.removeEventListener('change', onPermChange);
       }
     };
-  }, [startAutoGpsWatch]);
+  }, [hasEnteredApp, startAutoGpsWatch]);
 
   const toggleLiveTracking = useCallback(() => {
     if (liveTracking) {
@@ -1974,11 +2432,17 @@ export default function App() {
       return;
     }
     setFavorites((prev) => ({ ...prev, [slot]: place }));
+    if (authUser && !isEffectivelyOffline) {
+      saveFavoriteCloud(authUser, slot, place).catch(() => {});
+    }
     showToast(`${slot === 'casa' ? 'Casa' : 'Trabalho'} salvo: ${place.name}`);
   };
 
   const clearFavorite = (slot: 'casa' | 'trabalho') => {
     setFavorites((prev) => ({ ...prev, [slot]: null }));
+    if (authUser && !isEffectivelyOffline) {
+      deleteFavoriteCloud(authUser, slot).catch(() => {});
+    }
     showToast(`${slot === 'casa' ? 'Casa' : 'Trabalho'} removido.`);
   };
 
@@ -2020,9 +2484,18 @@ export default function App() {
       setMapClickMode('none');
       setActiveTab('rota');
       setMobileSheetOpen(true);
-      await calculateRoute(origin ?? driverLocation, latlng);
+      const startPt = hasGpsFix ? driverLocation : origin ?? driverLocation;
+      await calculateRoute(startPt, latlng);
     }
   };
+
+  const handleSelectRouteCallback = useCallback((id: string) => {
+    setSelectedRouteId(id);
+  }, []);
+
+  const handleUserPanCallback = useCallback(() => {
+    setFollowDriver(false);
+  }, []);
 
   const handleSubmitReport = async (data: {
     category: IncidentCategory;
@@ -2103,7 +2576,8 @@ export default function App() {
           region.bounds,
           region.zoomRange,
           64,
-          (done, total) => setDownloadProgress({ done, total })
+          (done, total) => setDownloadProgress({ done, total }),
+          mapStyle
         );
       }
       const savedPack: OfflineRegionPack = {
@@ -2147,7 +2621,8 @@ export default function App() {
         data.bounds,
         [Math.max(12, Math.min(14, mapZoom)), Math.min(15, mapZoom + 1)],
         54,
-        (done, total) => setDownloadProgress({ done, total })
+        (done, total) => setDownloadProgress({ done, total }),
+        mapStyle
       );
       const detected = detectCity(data.center, mergedCities);
       const customPack: OfflineRegionPack = {
@@ -2211,20 +2686,84 @@ export default function App() {
   const handleAskCopilot = useCallback(
     async (text: string, voiceMode = false) => {
       const normalizedVoice = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+      // Instant command: stop speaking right away (never ramble when told to stop!)
       if (
-        voiceMode &&
-        /(parar de ouvir|para de ouvir|modo silencio|pode parar|fica quieto|silencio ia|desligar microfone)/.test(
+        /^(para|parar|espera|pausa|chega|quieto|quieta|cala)$/.test(normalizedVoice.trim()) ||
+        /(para de falar|parar de falar|cala a boca|fica quieto|fica quieta|silencio|silenciar|chega de falar|parar voz|para a voz|pausa a voz|para ia|calar ia)/.test(
           normalizedVoice
         )
       ) {
+        voiceNav.stop();
+        updateSettings({ voiceEnabled: false });
+        showToast('Voz pausada. Diga "pode falar" ou toque no ícone de som para reativar.');
+        setCopilotMessages((prev) => [
+          ...prev,
+          { id: `u-${Date.now()}`, role: 'user', text, timestamp: formatTimeClock(new Date().toISOString()) },
+          {
+            id: `a-${Date.now() + 1}`,
+            role: 'assistant',
+            text: 'Ok, fiquei em silêncio. Continuo acompanhando o mapa e ouvindo você.',
+            engine: 'offline-local',
+            timestamp: formatTimeClock(new Date().toISOString()),
+          },
+        ]);
+        return;
+      }
+
+      // Instant command: resume voice guidance
+      if (/(pode falar|volta a falar|ativa a voz|ativar voz|falar de novo|ligar voz)/.test(normalizedVoice)) {
+        updateSettings({ voiceEnabled: true, copilotActive: true });
+        const reply = 'Voz reativada. Pode perguntar o que precisar.';
+        setCopilotMessages((prev) => [
+          ...prev,
+          { id: `u-${Date.now()}`, role: 'user', text, timestamp: formatTimeClock(new Date().toISOString()) },
+          { id: `a-${Date.now() + 1}`, role: 'assistant', text: reply, engine: 'offline-local', timestamp: formatTimeClock(new Date().toISOString()) },
+        ]);
+        voiceNav.speak(reply, undefined, 0, true);
+        return;
+      }
+
+      // Instant command: pause microphone listening
+      if (
+        voiceMode &&
+        /(parar de ouvir|para de ouvir|desligar microfone|fechar microfone)/.test(normalizedVoice)
+      ) {
+        updateSettings({ alwaysListen: false });
         stopHandsFreeRef.current?.();
-        const bye = 'Tudo bem, pausei o microfone. Continuo avisando as manobras e radares, e se quiser conversar é só tocar em Falar.';
+        const bye = 'Microfone pausado. Toque em Falar IA quando quiser voltar.';
         setCopilotMessages((prev) => [
           ...prev,
           { id: `u-${Date.now()}`, role: 'user', text, timestamp: formatTimeClock(new Date().toISOString()) },
           { id: `a-${Date.now() + 1}`, role: 'assistant', text: bye, engine: 'offline-local', timestamp: formatTimeClock(new Date().toISOString()) },
         ]);
         voiceNav.speak(bye, undefined, 0, true);
+        return;
+      }
+
+      // Instant voice shortcut: navigate to saved Home / Work
+      if (/(ir para casa|leva para casa|rota para casa|voltar para casa|ir pra casa)/.test(normalizedVoice)) {
+        if (favorites.casa) {
+          handleSelectSavedPlace(favorites.casa);
+          const reply = `Traçando rota para casa, ${favorites.casa.name}.`;
+          voiceNav.speak(reply, undefined, 0, true);
+          return;
+        }
+        const reply = 'Você ainda não salvou o endereço de Casa. Abra a aba Rota para salvar.';
+        voiceNav.speak(reply, undefined, 0, true);
+        showToast(reply);
+        return;
+      }
+      if (/(ir para o trabalho|leva para o trabalho|rota para o trabalho|ir pro trabalho)/.test(normalizedVoice)) {
+        if (favorites.trabalho) {
+          handleSelectSavedPlace(favorites.trabalho);
+          const reply = `Traçando rota para o trabalho, ${favorites.trabalho.name}.`;
+          voiceNav.speak(reply, undefined, 0, true);
+          return;
+        }
+        const reply = 'Você ainda não salvou o endereço do Trabalho. Abra a aba Rota para salvar.';
+        voiceNav.speak(reply, undefined, 0, true);
+        showToast(reply);
         return;
       }
 
@@ -2401,40 +2940,145 @@ export default function App() {
       updateSettings,
       handleToggleCopilot,
       handleFetchNearby,
+      favorites.casa,
+      favorites.trabalho,
+      showToast,
     ]
   );
 
-  // Hands-free two-way voice conversation while navigating
+  // Zero-touch hands-free two-way voice conversation (auto-starts & supports voice barge-in!)
   const handsFree = useHandsFreeCopilot({
     isNavigating,
     isThinking: copilotThinking,
     copilotActive: settings.copilotActive,
     voiceEnabled: settings.voiceEnabled,
+    autoStart: settings.alwaysListen,
+    allowOutsideNavigation: true,
+    keepScreenAwake: true,
     onTranscript: (spokenText) => {
       void handleAskCopilot(spokenText, true);
+    },
+    onVoiceInterrupt: () => {
+      showToast('Fala interrompida por voz — pode falar.');
     },
   });
   startHandsFreeRef.current = handsFree.start;
   stopHandsFreeRef.current = handsFree.stop;
+
+  const handleStopSpeaking = useCallback(() => {
+    handsFree.interruptSpeech(true);
+    showToast('Fala interrompida — pode falar agora.');
+  }, [handsFree, showToast]);
+
+  const speakQuickBriefing = useCallback(() => {
+    const camText = nearbyCamera
+      ? `Radar a ${formatDistance(nearbyCamera.distanceM)}, limite ${
+          nearbyCamera.camera.reliableLimit && nearbyCamera.camera.maxSpeedKmh
+            ? `${nearbyCamera.camera.maxSpeedKmh} quilômetros por hora`
+            : 'não informado'
+        }.`
+      : 'Sem radar imediato à frente.';
+    const incText = nearbyIncident
+      ? `${estimateIncidentCategoryLabel(nearbyIncident.incident.category)} em ${formatDistance(
+          nearbyIncident.distanceM
+        )}.`
+      : 'Sem ocorrências imediatas.';
+    const streetText = currentStreet?.roadName ? `Na ${currentStreet.roadName}. ` : '';
+    const remText = isNavigating
+      ? ` Restam ${formatDistance(navMetrics.remainingDistanceM)}.`
+      : '';
+    const msg = `${streetText}${currentCity ? `Em ${currentCity}. ` : ''}${camText} ${incText}${remText}`;
+    if (!settings.voiceEnabled) updateSettings({ voiceEnabled: true });
+    alertAudio.play('info', 'ai-brief', 1000);
+    voiceNav.speak(msg, undefined, 0, true);
+    showToast(msg);
+  }, [
+    nearbyCamera,
+    nearbyIncident,
+    currentStreet?.roadName,
+    currentCity,
+    isNavigating,
+    navMetrics.remainingDistanceM,
+    settings.voiceEnabled,
+    updateSettings,
+    showToast,
+  ]);
+
+  // Lock-screen & Bluetooth steering wheel Media Session controls for screen-off driving
+  useEffect(() => {
+    backgroundAudio.setCallbacks({
+      onPause: () => {
+        voiceNav.stop();
+      },
+      onStop: () => {
+        voiceNav.stop();
+      },
+      onPlay: () => {
+        if (!settings.voiceEnabled) updateSettings({ voiceEnabled: true });
+        if (isNavigating && navMetrics.currentStep) {
+          voiceNav.speak(
+            `${navMetrics.currentStep.instruction} em ${formatDistance(navMetrics.distanceToStepM)}.`,
+            undefined,
+            0,
+            true
+          );
+        } else {
+          speakQuickBriefing();
+        }
+      },
+      onNextTrack: () => {
+        speakQuickBriefing();
+      },
+    });
+  }, [isNavigating, navMetrics.currentStep, navMetrics.distanceToStepM, settings.voiceEnabled, updateSettings, speakQuickBriefing]);
+
+  // Update lock-screen metadata while navigating or listening hands-free
+  useEffect(() => {
+    if (!isNavigating && !handsFree.enabled) return;
+    if (isNavigating && selectedRoute) {
+      const title = navMetrics.currentStep?.instruction ?? 'Siga a rota destacada';
+      const artist = `${formatDistance(navMetrics.distanceToStepM)} · Restam ${formatDistance(
+        navMetrics.remainingDistanceM
+      )}`;
+      backgroundAudio.updateMetadata(title, artist, `RotaLivre · ${currentCity ?? 'GPS'}`);
+    } else {
+      backgroundAudio.updateMetadata(
+        'Copiloto IA ouvindo',
+        currentStreet?.roadName ? `${currentStreet.roadName} · ${currentCity ?? ''}` : 'Pronto para comandos de voz',
+        'RotaLivre GPS'
+      );
+    }
+  }, [
+    isNavigating,
+    handsFree.enabled,
+    selectedRoute,
+    navMetrics.currentStep?.instruction,
+    navMetrics.distanceToStepM,
+    navMetrics.remainingDistanceM,
+    currentCity,
+    currentStreet?.roadName,
+  ]);
 
   const handleToggleVoiceConversation = useCallback(() => {
     if (!handsFree.supported) {
       showToast('Reconhecimento de voz não disponível neste navegador. Use o botão IA para resumo falado.');
       return;
     }
-    if (!settings.copilotActive) {
-      updateSettings({ copilotActive: true, voiceEnabled: true });
-    } else if (!settings.voiceEnabled) {
-      updateSettings({ voiceEnabled: true });
+    if (handsFree.isAiSpeaking) {
+      handsFree.interruptSpeech(true);
+      showToast('Fala interrompida — pode falar agora.');
+      return;
     }
     const nextOn = handsFree.toggle();
     if (nextOn) {
-      showToast('Mãos livres ativado! Pode conversar dirigindo sem olhar para a tela.');
-      voiceNav.speak('Estou ouvindo. Pode falar.', undefined, 0, true);
+      updateSettings({ copilotActive: true, voiceEnabled: true, alwaysListen: true });
+      showToast('Sem toque ativo! Pode falar ou dizer "para" para interromper.');
+      voiceNav.speak('Estou ouvindo. Pode falar sem tocar na tela.', undefined, 0, true);
     } else {
-      showToast('Microfone pausado.');
+      updateSettings({ alwaysListen: false });
+      showToast('Escuta automática pausada.');
     }
-  }, [handsFree, settings.copilotActive, settings.voiceEnabled, updateSettings, showToast]);
+  }, [handsFree, updateSettings, showToast]);
 
   // Panel inner content shared between Desktop Left Rail and Mobile Bottom Sheet
   const renderPanelContent = () => {
@@ -2459,6 +3103,51 @@ export default function App() {
     if (activeTab === 'explorar') {
       return (
         <div className="space-y-5 pb-6">
+          {/* Account card (signed in or local guest mode) */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {authUser?.photoURL ? (
+                <img
+                  src={authUser.photoURL}
+                  alt={authUser.displayName || 'Motorista'}
+                  referrerPolicy="no-referrer"
+                  className="w-9 h-9 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+                  <UserIcon className="w-4 h-4" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {authUser ? authUser.displayName || 'Motorista' : 'Modo local (sem login)'}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {authUser ? authUser.email : 'Entre para salvar favoritos e histórico na nuvem'}
+                </div>
+              </div>
+            </div>
+            {authUser ? (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1 shrink-0 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sair</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleOpenLogin}
+                className="min-h-[34px] px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shrink-0 whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Entrar</span>
+              </button>
+            )}
+          </div>
+
           {/* Search input */}
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -3105,7 +3794,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    const ids = tripHistory.map((t) => t.id);
                     setTripHistory([]);
+                    if (authUser && !isEffectivelyOffline) {
+                      clearTripsCloud(authUser, ids).catch(() => {});
+                    }
                     showToast('Histórico limpo.');
                   }}
                   className="text-[11px] text-slate-500 hover:text-red-500 flex items-center gap-1"
@@ -3388,6 +4081,8 @@ export default function App() {
         downloadingRegionId={downloadingRegionId}
         downloadProgress={downloadProgress}
         storageStats={storageStats}
+        autoCachedAreasCount={downloadedRegions.length}
+        savedRoutesCount={savedRoutesCount}
         pendingReports={pendingReports}
         isBrowserOnline={isBrowserOnline}
         settings={settings}
@@ -3407,11 +4102,28 @@ export default function App() {
     );
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-dvh w-full flex flex-col items-center justify-center bg-slate-950 text-white gap-3">
+        <div className="w-10 h-10 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+        <span className="font-display text-sm font-semibold tracking-wide text-slate-300">
+          Carregando RotaLivre...
+        </span>
+      </div>
+    );
+  }
+
+  if (!authUser && !guestMode) {
+    return <LoginScreen darkMode={settings.darkMode} onSkipToLocal={handleSkipToLocal} />;
+  }
+
   return (
     <div className="relative w-full h-dvh overflow-hidden bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* FULL-VIEWPORT MAP */}
       <NavigationMap
         darkMode={settings.darkMode}
+        mapStyle={mapStyle}
+        mapLabels={mapLabels}
         isEffectivelyOffline={isEffectivelyOffline}
         center={mapCenter}
         zoom={mapZoom}
@@ -3439,10 +4151,10 @@ export default function App() {
         followDriver={followDriver}
         onMapMove={handleMapMove}
         onMapClick={handleMapClick}
-        onSelectRoute={(id) => setSelectedRouteId(id)}
+        onSelectRoute={handleSelectRouteCallback}
         onVoteIncident={handleVoteIncident}
         onNavigateToPlace={handleSelectPlace}
-        onUserPan={() => setFollowDriver(false)}
+        onUserPan={handleUserPanCallback}
         flyToTarget={flyToTarget}
         fitBoundsTarget={fitBoundsTarget}
       />
@@ -3491,7 +4203,13 @@ export default function App() {
         (gpsStatus === 'searching' || gpsStatus === 'denied' || gpsStatus === 'error') && (
           <div
             className={`fixed ${
-              isEffectivelyOffline ? 'top-12' : 'top-16 lg:top-3'
+              isEffectivelyOffline
+                ? handsFree.isAiSpeaking || favorites.casa || favorites.trabalho
+                  ? 'top-[156px] lg:top-12'
+                  : 'top-[112px] lg:top-12'
+                : handsFree.isAiSpeaking || favorites.casa || favorites.trabalho
+                ? 'top-[116px] lg:top-3'
+                : 'top-[72px] lg:top-3'
             } left-1/2 -translate-x-1/2 lg:left-[calc(50%+190px)] z-30 max-w-[92vw] px-3.5 py-2 rounded-xl shadow-lg flex items-center gap-2.5 text-xs font-medium ${
               gpsStatus === 'denied' || gpsStatus === 'error'
                 ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
@@ -3521,7 +4239,7 @@ export default function App() {
         <div className="fixed top-2 left-1/2 -translate-x-1/2 z-40 lg:left-[calc(50%+190px)] max-w-[92vw] px-3.5 py-2 rounded-xl bg-amber-600 text-white shadow-lg flex items-center gap-2 text-xs font-medium">
           <CloudOff className="w-4 h-4 shrink-0" />
           <span className="truncate">
-            Offline · trânsito e alertas{trafficUpdatedAt ? ` salvos às ${formatTimeClock(trafficUpdatedAt)}` : ''} podem estar desatualizados
+            Offline automático · mapa e rotas salvas{trafficUpdatedAt ? ` (trânsito ${formatTimeClock(trafficUpdatedAt)})` : ''}
           </span>
         </div>
       )}
@@ -3559,9 +4277,15 @@ export default function App() {
           voiceConvState={handsFree.state}
           voiceConvEnabled={handsFree.enabled}
           voiceConvSupported={handsFree.supported}
+          isAiSpeaking={handsFree.isAiSpeaking}
           heardTranscript={handsFree.heardTranscript}
           onToggleVoiceConversation={handleToggleVoiceConversation}
-          onToggleVoice={() => updateSettings({ voiceEnabled: !settings.voiceEnabled })}
+          onStopSpeaking={handleStopSpeaking}
+          onToggleVoice={() => {
+            const next = !settings.voiceEnabled;
+            updateSettings({ voiceEnabled: next });
+            if (!next) voiceNav.stop();
+          }}
           onToggleCopilot={() => handleToggleCopilot(!settings.copilotActive)}
           onTogglePause={() => setIsPaused((p) => !p)}
           onSimulateDetour={handleSimulateDetour}
@@ -3571,19 +4295,7 @@ export default function App() {
             setReportLocation(driverLocation);
             setReportModalOpen(true);
           }}
-          onQuickAISummary={() => {
-            const camText = nearbyCamera
-              ? `Radar a ${formatDistance(nearbyCamera.distanceM)}, limite ${nearbyCamera.camera.reliableLimit && nearbyCamera.camera.maxSpeedKmh ? `${nearbyCamera.camera.maxSpeedKmh} quilômetros por hora` : 'não informado'}.`
-              : 'Sem radar imediato à frente.';
-            const incText = nearbyIncident
-              ? `${estimateIncidentCategoryLabel(nearbyIncident.incident.category)} em ${formatDistance(nearbyIncident.distanceM)}.`
-              : 'Sem ocorrências imediatas.';
-            const streetText = currentStreet?.roadName ? `Na ${currentStreet.roadName}. ` : '';
-            const msg = `${streetText}${currentCity ? `Em ${currentCity}. ` : ''}${camText} ${incText} Restam ${formatDistance(navMetrics.remainingDistanceM)}.`;
-            alertAudio.play('info', 'ai-brief', 1000);
-            voiceNav.speak(msg, undefined, 0, true);
-            showToast(msg);
-          }}
+          onQuickAISummary={speakQuickBriefing}
         />
       )}
 
@@ -3617,6 +4329,80 @@ export default function App() {
                 Relatar
               </button>
             </div>
+          </div>
+
+          {/* Dedicated Voice IA Bar inside sidebar (never overlaps the map or street card) */}
+          <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/60 flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleVoiceConversation}
+                className={`flex-1 min-h-[42px] px-3.5 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all whitespace-nowrap ${
+                  handsFree.enabled
+                    ? handsFree.isAiSpeaking
+                      ? 'bg-blue-600 hover:bg-blue-700 text-white ring-2 ring-blue-300'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-300 animate-pulse'
+                    : 'bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 shadow-sm'
+                }`}
+                aria-label={handsFree.enabled ? 'Pausar conversa com IA' : 'Falar com a IA'}
+              >
+                {handsFree.enabled ? <Mic className="w-4 h-4 shrink-0" /> : <MicOff className="w-4 h-4 shrink-0" />}
+                <span>
+                  {handsFree.enabled
+                    ? handsFree.isAiSpeaking
+                      ? 'Interromper IA'
+                      : 'Ouvindo você...'
+                    : 'Falar IA'}
+                </span>
+              </button>
+
+              {handsFree.isAiSpeaking && (
+                <button
+                  type="button"
+                  onClick={handleStopSpeaking}
+                  className="min-h-[42px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-xs shadow-sm flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  aria-label="Parar a fala da IA"
+                >
+                  <VolumeX className="w-4 h-4 shrink-0" />
+                  <span>Parar fala</span>
+                </button>
+              )}
+            </div>
+
+            {handsFree.enabled && (
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium text-center leading-tight">
+                {handsFree.state === 'denied'
+                  ? 'Permita o microfone uma vez para conversar sem tocar na tela.'
+                  : handsFree.isAiSpeaking
+                  ? 'Diga "para" ou "silêncio" para interromper sem tocar na tela.'
+                  : 'Escuta sem toque ativa — pode falar a qualquer momento.'}
+              </div>
+            )}
+
+            {(favorites.casa || favorites.trabalho) && (
+              <div className="flex items-center gap-2">
+                {favorites.casa && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSavedPlace(favorites.casa!)}
+                    className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-medium text-xs hover:bg-slate-50 dark:hover:bg-slate-700 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Home className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span>Casa</span>
+                  </button>
+                )}
+                {favorites.trabalho && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSavedPlace(favorites.trabalho!)}
+                    className="flex-1 min-h-[34px] px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-medium text-xs hover:bg-slate-50 dark:hover:bg-slate-700 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <Briefcase className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Trabalho</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Primary Segmented Tabs */}
@@ -3659,6 +4445,147 @@ export default function App() {
 
       {/* MAP FLOATING ACTION CONTROLS (Right side) */}
       <div className={`fixed right-3 z-20 flex flex-col gap-2 ${isNavigating ? 'bottom-44' : 'bottom-24 lg:bottom-6'}`}>
+        {/* Legend button & visual icon reference */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setShowLegendMenu((v) => !v);
+              setShowLayerMenu(false);
+              setShowVehicleMenu(false);
+            }}
+            className={`w-11 h-11 rounded-2xl border shadow-lg flex items-center justify-center transition-colors backdrop-blur-md ${
+              showLegendMenu
+                ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
+                : 'bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+            aria-label="Legenda dos ícones do mapa"
+            title="Legenda dos ícones"
+          >
+            <Info className="w-5 h-5" />
+          </button>
+
+          {showLegendMenu && (
+            <div className="absolute right-14 bottom-0 w-72 max-h-[70dvh] overflow-y-auto custom-scroll rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-3 backdrop-blur-md">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-900 dark:text-slate-100 pb-1.5 border-b border-slate-100 dark:border-slate-800">
+                <span>Legenda do mapa</span>
+                <button
+                  type="button"
+                  onClick={() => setShowLegendMenu(false)}
+                  className="text-slate-400 hover:text-slate-600"
+                  aria-label="Fechar legenda"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Traffic flow scale with real car-queue icons */}
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Trânsito nas vias (ícones de carro)
+                </div>
+                <div className="grid grid-cols-4 gap-1 text-[10px] font-semibold text-center">
+                  <div className="flex flex-col items-center gap-1">
+                    <img src={legendIcons.trafficLight} alt="Livre" className="w-6 h-6 object-contain" />
+                    <div className="w-full h-1.5 rounded-full bg-emerald-500" />
+                    <span className="text-slate-600 dark:text-slate-300">Livre</span>
+                  </div>
+                  <div className="flex flex-col items-center gap-1">
+                    <img src={legendIcons.trafficModerate} alt="Moderado" className="w-6 h-6 object-contain" />
+                    <div className="w-full h-1.5 rounded-full bg-amber-500" />
+                    <span className="text-slate-600 dark:text-slate-300">Moderado</span>
+                  </div>
+                  <div className="flex flex-col items-center gap-1">
+                    <img src={legendIcons.trafficHeavy} alt="Intenso" className="w-6 h-6 object-contain" />
+                    <div className="w-full h-1.5 rounded-full bg-orange-600" />
+                    <span className="text-slate-600 dark:text-slate-300">Intenso</span>
+                  </div>
+                  <div className="flex flex-col items-center gap-1">
+                    <img src={legendIcons.trafficStopped} alt="Parado" className="w-6 h-6 object-contain" />
+                    <div className="w-full h-1.5 rounded-full bg-red-700" />
+                    <span className="text-slate-600 dark:text-slate-300">Parado</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Core driver icons */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Fiscalização e alertas
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 text-[11px] text-slate-700 dark:text-slate-200">
+                  {[
+                    { icon: legendIcons.trafficHeavy, label: 'Trânsito / lentidão', hint: 'Faixa e ícone de atraso' },
+                    { icon: legendIcons.blitz, label: 'Blitz / operação', hint: 'Relatos e fontes públicas' },
+                    { icon: legendIcons.signal, label: 'Semáforo', hint: 'Cadastrado no mapa' },
+                    { icon: legendIcons.camera, label: 'Radar / velocidade', hint: 'Limite sinalizado' },
+                    { icon: legendIcons.enforcement, label: 'Fiscalização / balança', hint: 'Postos de controle' },
+                    { icon: legendIcons.police, label: 'Posto policial / PRF', hint: 'Unidades fixas' },
+                  ].map((entry) => (
+                    <div key={entry.label} className="flex items-center gap-2.5">
+                      <img
+                        src={entry.icon}
+                        alt={entry.label}
+                        className="w-6 h-6 shrink-0 object-contain pointer-events-none"
+                      />
+                      <div className="min-w-0 leading-tight">
+                        <div className="font-semibold truncate">{entry.label}</div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{entry.hint}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Road incidents & safety */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Ocorrências e sinalização
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 text-[10px] font-medium text-slate-700 dark:text-slate-300">
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.accident} alt="Acidente" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Acidente</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.pothole} alt="Buraco" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Buraco</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.closure} alt="Interdição" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Interdição</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.toll} alt="Pedágio" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Pedágio</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.bump} alt="Lombada" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Lombada</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <img src={legendIcons.stop} alt="PARE" className="w-5 h-5 shrink-0 object-contain" />
+                    <span>Placa PARE</span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLegendMenu(false);
+                  setReportLocation(driverLocation);
+                  setReportModalOpen(true);
+                }}
+                className="w-full py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Relatar blitz ou trânsito</span>
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* Vehicle type selector */}
         <div className="relative">
           <button
@@ -3666,6 +4593,7 @@ export default function App() {
             onClick={() => {
               setShowVehicleMenu((v) => !v);
               setShowLayerMenu(false);
+              setShowLegendMenu(false);
             }}
             className="w-11 h-11 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white border border-blue-500 shadow-lg flex items-center justify-center transition-colors backdrop-blur-md"
             aria-label="Selecionar tipo de veículo"
@@ -3722,6 +4650,7 @@ export default function App() {
             onClick={() => {
               setShowLayerMenu((v) => !v);
               setShowVehicleMenu(false);
+              setShowLegendMenu(false);
             }}
             className="w-11 h-11 rounded-2xl bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 shadow-lg flex items-center justify-center hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors backdrop-blur-md"
             aria-label="Camadas do mapa"
@@ -3731,9 +4660,9 @@ export default function App() {
           </button>
 
           {showLayerMenu && (
-            <div className="absolute right-14 bottom-0 w-56 rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-2xl p-3 space-y-2 backdrop-blur-md">
+            <div className="absolute right-14 bottom-0 w-72 max-h-[70dvh] overflow-y-auto custom-scroll rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-2xl p-3 space-y-2 backdrop-blur-md">
               <div className="flex items-center justify-between text-xs font-semibold text-slate-900 dark:text-slate-100 pb-1 border-b border-slate-100 dark:border-slate-800">
-                <span>Camadas do mapa</span>
+                <span>Camadas e estilo</span>
                 <button
                   type="button"
                   onClick={() => setShowLayerMenu(false)}
@@ -3743,29 +4672,91 @@ export default function App() {
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              {(
-                [
-                  { key: 'traffic', label: 'Trânsito ao vivo' },
-                  { key: 'cameras', label: 'Radares e limites' },
-                  { key: 'signals', label: 'Semáforos cadastrados' },
-                  { key: 'roadFeatures', label: 'Lombadas, pare, pedágio e faixas' },
-                  { key: 'incidents', label: 'Buracos, objetos e blitz' },
-                  { key: 'riskAreas', label: 'Áreas de atenção histórica' },
-                  { key: 'cityBorders', label: 'Limites de município' },
-                ] as const
-              ).map((item) => (
-                <label key={item.key} className="flex items-center justify-between text-xs py-0.5 cursor-pointer">
-                  <span className="text-slate-700 dark:text-slate-300">{item.label}</span>
-                  <input
-                    type="checkbox"
-                    checked={layers[item.key]}
-                    onChange={(e) =>
-                      setLayers((prev) => ({ ...prev, [item.key]: e.target.checked }))
-                    }
-                    className="w-4 h-4 accent-blue-600"
-                  />
-                </label>
-              ))}
+              <div className="pb-2 border-b border-slate-100 dark:border-slate-800">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1.5">
+                  Estilo do mapa
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'detalhado', label: 'Ruas' },
+                      { id: 'voyager', label: 'CARTO' },
+                      { id: 'noturno', label: 'Noite' },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => handleSelectMapStyle(st.id)}
+                      className={`py-1.5 px-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                        mapStyle === st.id
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-1">
+                {(
+                  [
+                    { key: 'traffic', label: 'Trânsito ao vivo', icon: legendIcons.trafficHeavy, count: traffic.length },
+                    { key: 'incidents', label: 'Blitz, acidentes e buracos', icon: legendIcons.blitz, count: activeIncidents.length },
+                    { key: 'cameras', label: 'Radares e limites', icon: legendIcons.camera, count: mergedCameras.length },
+                    { key: 'signals', label: 'Semáforos cadastrados', icon: legendIcons.signal, count: mergedSignals.length },
+                    { key: 'police', label: 'Postos policiais / PRF', icon: legendIcons.police, count: featureCounts.police },
+                    { key: 'enforcement', label: 'Fiscalização e balanças', icon: legendIcons.enforcement, count: featureCounts.enforcement },
+                    { key: 'roadFeatures', label: 'Pedágio, lombada e pare', icon: legendIcons.bump, count: featureCounts.others },
+                    { key: 'riskAreas', label: 'Áreas de atenção histórica', icon: null, count: riskAreas.length },
+                    { key: 'cityBorders', label: 'Limites de município', icon: null, count: mergedCities.length },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 text-xs py-1 px-1 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0 text-slate-700 dark:text-slate-200">
+                      {item.icon ? (
+                        <img
+                          src={item.icon}
+                          alt=""
+                          className="w-5 h-5 shrink-0 object-contain pointer-events-none"
+                        />
+                      ) : (
+                        <span
+                          className={`w-5 h-5 shrink-0 rounded-md border flex items-center justify-center ${
+                            item.key === 'riskAreas'
+                              ? 'bg-red-500/15 border-red-500/50 text-red-600 dark:text-red-400'
+                              : 'bg-blue-500/15 border-blue-500/50 border-dashed text-blue-600 dark:text-blue-400'
+                          }`}
+                        >
+                          {item.key === 'riskAreas' ? (
+                            <ShieldAlert className="w-3 h-3" />
+                          ) : (
+                            <MapPin className="w-3 h-3" />
+                          )}
+                        </span>
+                      )}
+                      <span className="truncate font-medium">{item.label}</span>
+                      {item.count > 0 && (
+                        <span className="text-[10px] font-semibold text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                          {item.count}
+                        </span>
+                      )}
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={layers[item.key]}
+                      onChange={(e) =>
+                        setLayers((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                      }
+                      className="w-4 h-4 accent-blue-600 shrink-0"
+                    />
+                  </label>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -3796,33 +4787,98 @@ export default function App() {
         )}
       </div>
 
-      {/* MOBILE COMPACT TOP BAR (Only when not navigating — obeys 15% sticky cap) */}
+      {/* MOBILE COMPACT TOP BAR (Includes Falar IA cleanly without overlapping the street card) */}
       {!isNavigating && !mobileSheetOpen && (
-        <div className="lg:hidden fixed top-3 left-3 right-3 z-20 pt-safe flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('explorar');
-              setMobileSheetOpen(true);
-            }}
-            className="flex-1 h-12 px-4 rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-lg backdrop-blur-md flex items-center gap-2.5 text-left"
-          >
-            <Search className="w-4 h-4 text-slate-500 shrink-0" />
-            <span className="text-sm text-slate-600 dark:text-slate-300 truncate">
-              {destinationLabel || 'Para onde vamos?'}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setReportLocation(driverLocation);
-              setReportModalOpen(true);
-            }}
-            className="h-12 px-3.5 rounded-2xl bg-amber-500 text-slate-950 font-semibold text-xs shadow-lg flex items-center gap-1.5 shrink-0"
-          >
-            <AlertTriangle className="w-4 h-4" />
-            <span>Relatar</span>
-          </button>
+        <div
+          className={`lg:hidden fixed ${
+            isEffectivelyOffline ? 'top-12' : 'top-3'
+          } left-3 right-3 z-20 pt-safe flex flex-col gap-2 pointer-events-none`}
+        >
+          <div className="flex items-center gap-2 pointer-events-auto">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('explorar');
+                setMobileSheetOpen(true);
+              }}
+              className="flex-1 min-w-0 h-12 px-3.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-lg backdrop-blur-md flex items-center gap-2 text-left"
+            >
+              <Search className="w-4 h-4 text-slate-500 shrink-0" />
+              <span className="text-sm text-slate-600 dark:text-slate-300 truncate">
+                {destinationLabel || 'Para onde vamos?'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={handleToggleVoiceConversation}
+              className={`h-12 px-3.5 rounded-2xl font-bold text-xs shadow-lg flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
+                handsFree.enabled
+                  ? handsFree.isAiSpeaking
+                    ? 'bg-blue-600 text-white ring-2 ring-blue-300'
+                    : 'bg-emerald-600 text-white ring-2 ring-emerald-300 animate-pulse'
+                  : 'bg-slate-900/95 hover:bg-slate-800 text-white border border-white/20'
+              }`}
+              aria-label={handsFree.enabled ? 'Pausar conversa com IA' : 'Falar com a IA'}
+            >
+              {handsFree.enabled ? <Mic className="w-4 h-4 shrink-0" /> : <MicOff className="w-4 h-4 shrink-0" />}
+              <span>
+                {handsFree.enabled
+                  ? handsFree.isAiSpeaking
+                    ? 'Parar'
+                    : 'Ouvindo'
+                  : 'Falar IA'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setReportLocation(driverLocation);
+                setReportModalOpen(true);
+              }}
+              className="h-12 w-12 sm:w-auto sm:px-3.5 rounded-2xl bg-amber-500 text-slate-950 font-semibold text-xs shadow-lg flex items-center justify-center gap-1.5 shrink-0"
+              aria-label="Relatar trânsito ou blitz"
+              title="Relatar trânsito ou blitz"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Relatar</span>
+            </button>
+          </div>
+
+          {(handsFree.isAiSpeaking || favorites.casa || favorites.trabalho) && (
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pointer-events-auto">
+              {handsFree.isAiSpeaking && (
+                <button
+                  type="button"
+                  onClick={handleStopSpeaking}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-lg ring-2 ring-red-300 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  aria-label="Parar a fala da IA"
+                >
+                  <VolumeX className="w-4 h-4 shrink-0" />
+                  <span>Parar fala</span>
+                </button>
+              )}
+              {favorites.casa && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectSavedPlace(favorites.casa!)}
+                  className="min-h-[36px] px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-semibold text-xs shadow-md flex items-center gap-1.5 whitespace-nowrap shrink-0 backdrop-blur-md"
+                >
+                  <Home className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>Casa</span>
+                </button>
+              )}
+              {favorites.trabalho && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectSavedPlace(favorites.trabalho!)}
+                  className="min-h-[36px] px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 font-semibold text-xs shadow-md flex items-center gap-1.5 whitespace-nowrap shrink-0 backdrop-blur-md"
+                >
+                  <Briefcase className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>Trabalho</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 

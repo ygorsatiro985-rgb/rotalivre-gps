@@ -188,6 +188,8 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
                     ? 'bg-blue-700/95 text-white ring-2 ring-white/40'
                     : voiceConvState === 'thinking'
                     ? 'bg-amber-600/95 text-white'
+                    : voiceConvState === 'standby'
+                    ? 'bg-slate-900/90 text-slate-100 border border-white/15'
                     : 'bg-emerald-700/95 text-white'
                 }`}
               >
@@ -195,20 +197,26 @@ export const NavigationHUD: React.FC<NavigationHUDProps> = ({
                   {voiceConvState === 'listening' && (
                     <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
                   )}
-                  <span className="relative inline-flex rounded-full h-3 w-3 bg-white" />
+                  <span
+                    className={`relative inline-flex rounded-full h-3 w-3 ${
+                      voiceConvState === 'standby' ? 'bg-emerald-400' : 'bg-white'
+                    }`}
+                  />
                 </span>
                 <span className="truncate flex-1">
                   {voiceConvState === 'denied'
                     ? 'Microfone bloqueado — toque para liberar'
                     : isAiSpeaking || voiceConvState === 'speaking'
-                    ? 'IA falando — diga "para" para interromper sem tocar'
+                    ? 'IA falando — diga "para" para interromper'
                     : voiceConvState === 'thinking'
                     ? heardTranscript
                       ? `Entendi: "${heardTranscript}"...`
                       : 'Preparando resposta por voz...'
+                    : voiceConvState === 'standby'
+                    ? 'Em espera — diga "Ei IA" ou "Rota Livre"'
                     : heardTranscript
                     ? `Ouvi: "${heardTranscript}"`
-                    : 'Sem toque ativo — pode falar a qualquer momento'}
+                    : 'Pode falar — estou ouvindo'}
                 </span>
                 {voiceConvState !== 'denied' && (
                   <Mic className="w-4 h-4 shrink-0 opacity-90" />

@@ -272,20 +272,40 @@ async function startServer() {
       return;
     }
 
-    const qLower = q.toLowerCase();
-    const localMatches = ALL_SEED_POIS.filter(
-      (p) =>
-        p.name.toLowerCase().includes(qLower) ||
-        p.subtitle.toLowerCase().includes(qLower) ||
-        p.city.toLowerCase().includes(qLower)
-    );
+    const normalizeSearch = (s: string) =>
+      s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const qNorm = normalizeSearch(q);
+
+    const cityMatches: SearchPlace[] = CITY_BOUNDARIES.filter((c) =>
+      normalizeSearch(`${c.name} ${c.state}`).includes(qNorm)
+    )
+      .sort((a, b) => {
+        const aExact = normalizeSearch(a.name) === qNorm ? 0 : normalizeSearch(a.name).startsWith(qNorm) ? 1 : 2;
+        const bExact = normalizeSearch(b.name) === qNorm ? 0 : normalizeSearch(b.name).startsWith(qNorm) ? 1 : 2;
+        return aExact - bExact || a.name.localeCompare(b.name, 'pt-BR');
+      })
+      .map((c) => ({
+        id: `city-${c.id}`,
+        name: `${c.name} - ${c.state}`,
+        subtitle: `Cidade · ${c.state}, Brasil`,
+        category: 'Cidade',
+        city: c.name,
+        lat: c.center.lat,
+        lng: c.center.lng,
+        source: 'offline-poi' as const,
+      }));
+
+    const localMatches = ALL_SEED_POIS.filter((p) => {
+      const hay = normalizeSearch(`${p.name} ${p.subtitle} ${p.city}`);
+      return hay.includes(qNorm);
+    });
 
     try {
-      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=br&accept-language=pt-BR&limit=7&q=${encodeURIComponent(q)}`;
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=br&accept-language=pt-BR&limit=10&q=${encodeURIComponent(q)}`;
       const upstream = await fetchWithTimeout(
         url,
         { headers: { 'User-Agent': 'RotaLivreNavigationApp/1.0' } },
-        6000
+        6500
       );
       if (upstream.ok) {
         const data = (await upstream.json()) as Array<{
@@ -293,12 +313,15 @@ async function startServer() {
           display_name: string;
           name?: string;
           type?: string;
+          addresstype?: string;
+          category?: string;
           lat: string;
           lon: string;
           address?: {
             city?: string;
             town?: string;
             municipality?: string;
+            village?: string;
             state?: string;
             suburb?: string;
             road?: string;
@@ -309,13 +332,23 @@ async function startServer() {
             item.address?.city ||
             item.address?.town ||
             item.address?.municipality ||
+            item.address?.village ||
             'Brasil';
+          const state = item.address?.state || '';
           const parts = item.display_name.split(',').map((s) => s.trim());
+          const isCityLike =
+            ['city', 'town', 'municipality', 'village', 'administrative'].includes(item.addresstype || '') ||
+            ['city', 'town', 'municipality', 'village', 'administrative'].includes(item.type || '');
+          const label = isCityLike
+            ? `${item.name || city}${state ? ` - ${state}` : ''}`
+            : item.name || item.address?.road || parts[0];
           return {
             id: `nom-${item.place_id}`,
-            name: item.name || item.address?.road || parts[0],
-            subtitle: parts.slice(1, 4).join(', ') || `${city}`,
-            category: item.type || 'Local',
+            name: label,
+            subtitle: isCityLike
+              ? `Cidade · ${parts.slice(1, 3).join(', ') || 'Brasil'}`
+              : parts.slice(1, 4).join(', ') || `${city}`,
+            category: isCityLike ? 'Cidade' : item.type || 'Local',
             city,
             lat: Number(item.lat),
             lng: Number(item.lon),
@@ -323,21 +356,53 @@ async function startServer() {
           };
         });
 
-        const merged: SearchPlace[] = [...localMatches];
+        // Sort remote cities first if the query strongly matches the city name
+        remote.sort((a, b) => {
+          const aScore =
+            a.category === 'Cidade' && normalizeSearch(a.name).startsWith(qNorm)
+              ? 0
+              : a.category === 'Cidade'
+              ? 1
+              : normalizeSearch(a.name).startsWith(qNorm)
+              ? 2
+              : 3;
+          const bScore =
+            b.category === 'Cidade' && normalizeSearch(b.name).startsWith(qNorm)
+              ? 0
+              : b.category === 'Cidade'
+              ? 1
+              : normalizeSearch(b.name).startsWith(qNorm)
+              ? 2
+              : 3;
+          return aScore - bScore;
+        });
+
+        const merged: SearchPlace[] = [...cityMatches];
         for (const r of remote) {
           const duplicate = merged.some(
-            (m) => haversineM(m.lat, m.lng, r.lat, r.lng) < 120 && m.name.toLowerCase() === r.name.toLowerCase()
+            (m) =>
+              (haversineM(m.lat, m.lng, r.lat, r.lng) < 4000 &&
+                m.category === 'Cidade' &&
+                r.category === 'Cidade') ||
+              (haversineM(m.lat, m.lng, r.lat, r.lng) < 120 &&
+                normalizeSearch(m.name) === normalizeSearch(r.name))
           );
           if (!duplicate) merged.push(r);
         }
-        res.json({ results: merged.slice(0, 10), source: 'nominatim+local' });
+        for (const l of localMatches) {
+          const duplicate = merged.some(
+            (m) => haversineM(m.lat, m.lng, l.lat, l.lng) < 120 && normalizeSearch(m.name) === normalizeSearch(l.name)
+          );
+          if (!duplicate) merged.push(l);
+        }
+        res.json({ results: merged.slice(0, 12), source: 'nominatim+local' });
         return;
       }
     } catch {
       // Graceful fallback to local matches
     }
 
-    res.json({ results: localMatches, source: 'local-fallback' });
+    res.json({ results: [...cityMatches, ...localMatches].slice(0, 12), source: 'local-fallback' });
   });
 
   // Calculate online route via OSRM with Portuguese turn-by-turn steps
@@ -518,11 +583,24 @@ async function startServer() {
 
       const filtered = q.length > 0
         ? list
-            .filter((m) => {
-              const norm = `${m.name} ${m.state}`.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-              return norm.includes(q);
+            .map((m) => {
+              const nameNorm = m.name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+              const fullNorm = `${nameNorm} ${m.state.toLowerCase()}`;
+              if (!fullNorm.includes(q)) return null;
+              const score =
+                nameNorm === q
+                  ? 0
+                  : nameNorm.startsWith(q)
+                  ? 1
+                  : nameNorm.split(/\s+/).some((w) => w.startsWith(q))
+                  ? 2
+                  : 3;
+              return { m, score };
             })
+            .filter((x): x is { m: BrazilianMunicipality; score: number } => x !== null)
+            .sort((a, b) => a.score - b.score || a.m.name.localeCompare(b.m.name, 'pt-BR'))
             .slice(0, 25)
+            .map((x) => x.m)
         : list.slice(0, 30);
 
       res.json({
@@ -549,6 +627,14 @@ async function startServer() {
       res.json(cached.data);
       return;
     }
+    const nameNorm = name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const stateNorm = state.toLowerCase();
+    const localCity = CITY_BOUNDARIES.find(
+      (c) =>
+        c.name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '') === nameNorm &&
+        (!stateNorm || c.state.toLowerCase() === stateNorm)
+    );
+
     try {
       const q = `${name}${state ? `, ${state}` : ''}, Brasil`;
       const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=br&limit=1&accept-language=pt-BR&q=${encodeURIComponent(q)}`;
@@ -572,8 +658,29 @@ async function startServer() {
           return;
         }
       }
+      if (localCity) {
+        const payload = {
+          name: localCity.name,
+          state: localCity.state,
+          lat: localCity.center.lat,
+          lng: localCity.center.lng,
+          displayName: `${localCity.name}, ${localCity.state}, Brasil`,
+        };
+        res.json(payload);
+        return;
+      }
       res.status(404).json({ error: 'Cidade não localizada no mapa.' });
     } catch {
+      if (localCity) {
+        res.json({
+          name: localCity.name,
+          state: localCity.state,
+          lat: localCity.center.lat,
+          lng: localCity.center.lng,
+          displayName: `${localCity.name}, ${localCity.state}, Brasil`,
+        });
+        return;
+      }
       res.status(502).json({ error: 'Falha ao geocodificar cidade.' });
     }
   });

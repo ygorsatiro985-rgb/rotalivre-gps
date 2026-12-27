@@ -250,6 +250,7 @@ export interface NavigationSettings {
   voiceEnabled: boolean;
   copilotActive: boolean;
   alwaysListen: boolean;
+  speakOnlyWhenCalled: boolean;
   soundAlertsEnabled: boolean;
   localNotificationsEnabled: boolean;
   cameraAlertDistanceM: number;

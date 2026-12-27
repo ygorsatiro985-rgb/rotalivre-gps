@@ -201,6 +201,7 @@ const DEFAULT_SETTINGS: NavigationSettings = {
   voiceEnabled: true,
   copilotActive: true,
   alwaysListen: true,
+  speakOnlyWhenCalled: true,
   soundAlertsEnabled: true,
   localNotificationsEnabled: false,
   cameraAlertDistanceM: 400,
@@ -488,6 +489,8 @@ export default function App() {
   const [ibgeCities, setIbgeCities] = useState<BrazilianMunicipality[]>([]);
   const [ibgeTotalCount, setIbgeTotalCount] = useState<number>(0);
   const [ibgeLoading, setIbgeLoading] = useState(false);
+  const [searchCityMatches, setSearchCityMatches] = useState<BrazilianMunicipality[]>([]);
+  const [routingCityKey, setRoutingCityKey] = useState<string | null>(null);
 
   // City transition & live alerts
   const [currentCity, setCurrentCity] = useState<string | null>(initialGps?.city ?? null);
@@ -1230,21 +1233,35 @@ export default function App() {
     [isEffectivelyOffline, fetchOsmFeaturesForBounds]
   );
 
-  // Search places (online Nominatim proxy vs real offline local search)
+  // Search places + Brazilian cities simultaneously (accent-insensitive, instant local fallback!)
   useEffect(() => {
     const q = searchQuery.trim();
     if (q.length < 2) {
       setSearchResults(mergedLocalPois.slice(0, 8));
+      setSearchCityMatches([]);
       setSearchSource(isEffectivelyOffline ? 'offline-local' : 'local');
       return;
     }
 
-    const qLower = q.toLowerCase();
-    const localMatches = mergedLocalPois.filter(
-      (p) =>
-        p.name.toLowerCase().includes(qLower) ||
-        p.subtitle.toLowerCase().includes(qLower) ||
-        p.city.toLowerCase().includes(qLower)
+    const norm = (s: string) =>
+      s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const qNorm = norm(q);
+
+    // Instant local Brazilian city suggestions (0ms, works even offline!)
+    const localCityMatches: BrazilianMunicipality[] = CITY_BOUNDARIES.filter((c) =>
+      norm(`${c.name} ${c.state}`).includes(qNorm)
+    )
+      .sort((a, b) => {
+        const aScore = norm(a.name) === qNorm ? 0 : norm(a.name).startsWith(qNorm) ? 1 : 2;
+        const bScore = norm(b.name) === qNorm ? 0 : norm(b.name).startsWith(qNorm) ? 1 : 2;
+        return aScore - bScore || a.name.localeCompare(b.name, 'pt-BR');
+      })
+      .slice(0, 6)
+      .map((c, idx) => ({ id: -1000 - idx, name: c.name, state: c.state, region: 'Brasil' }));
+    setSearchCityMatches(localCityMatches);
+
+    const localMatches = mergedLocalPois.filter((p) =>
+      norm(`${p.name} ${p.subtitle} ${p.city}`).includes(qNorm)
     );
 
     if (isEffectivelyOffline) {
@@ -1256,9 +1273,23 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       setSearchLoading(true);
       try {
-        const res = await apiFetch(`/api/search?q=${encodeURIComponent(q)}`);
-        if (res.ok) {
-          const data = await res.json();
+        const [searchRes, cityRes] = await Promise.allSettled([
+          apiFetch(`/api/search?q=${encodeURIComponent(q)}`),
+          apiFetch(`/api/ibge/municipalities?q=${encodeURIComponent(q)}`),
+        ]);
+
+        if (cityRes.status === 'fulfilled' && cityRes.value.ok) {
+          const cityData = await cityRes.value.json();
+          const remoteCities: BrazilianMunicipality[] = Array.isArray(cityData.municipalities)
+            ? cityData.municipalities.slice(0, 6)
+            : [];
+          if (remoteCities.length > 0) {
+            setSearchCityMatches(remoteCities);
+          }
+        }
+
+        if (searchRes.status === 'fulfilled' && searchRes.value.ok) {
+          const data = await searchRes.value.json();
           const fetched: SearchPlace[] = data.results ?? localMatches;
           setSearchResults(fetched);
           setSearchSource(data.source ?? 'nominatim');
@@ -1286,7 +1317,7 @@ export default function App() {
       } finally {
         setSearchLoading(false);
       }
-    }, 320);
+    }, 260);
 
     return () => window.clearTimeout(timer);
   }, [searchQuery, isEffectivelyOffline, mergedLocalPois]);
@@ -1334,7 +1365,7 @@ export default function App() {
           timestamp: new Date().toISOString(),
         };
         setCityTransition(ev);
-        if (settings.announceCities && (isNavigating || liveTracking) && settings.copilotActive) {
+        if (settings.announceCities && (isNavigating || liveTracking) && settings.copilotActive && !settings.speakOnlyWhenCalled) {
           alertAudio.play('city', `city-${newCity}`, 25000);
           voiceNav.speak(
             `Saindo de ${exited}. Entrando em ${newCity}.`,
@@ -1356,7 +1387,7 @@ export default function App() {
       }
       prevCityRef.current = newCity;
     },
-    [settings.announceCities, settings.copilotActive, settings.localNotificationsEnabled, isNavigating, liveTracking]
+    [settings.announceCities, settings.copilotActive, settings.speakOnlyWhenCalled, settings.localNotificationsEnabled, isNavigating, liveTracking]
   );
 
   useEffect(() => {
@@ -1556,6 +1587,70 @@ export default function App() {
       }
     },
     [isEffectivelyOffline, showToast]
+  );
+
+  // Route directly to any Brazilian city without overwriting the driver's real GPS origin!
+  const handleRouteToCity = useCallback(
+    async (city: BrazilianMunicipality) => {
+      const key = `${city.name}-${city.state}`;
+      setRoutingCityKey(key);
+      const norm = (s: string) =>
+        s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      const localBoundary = CITY_BOUNDARIES.find(
+        (c) => norm(c.name) === norm(city.name) && (!city.state || c.state.toUpperCase() === city.state.toUpperCase())
+      );
+
+      let targetPt: LatLng | null = localBoundary ? localBoundary.center : null;
+
+      if (!isEffectivelyOffline) {
+        try {
+          const res = await apiFetch(
+            `/api/geocode-city?name=${encodeURIComponent(city.name)}&state=${encodeURIComponent(city.state)}`
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (Number.isFinite(Number(data.lat)) && Number.isFinite(Number(data.lng))) {
+              targetPt = { lat: Number(data.lat), lng: Number(data.lng) };
+            }
+          }
+        } catch {
+          // Fallback to localBoundary if available
+        }
+      }
+
+      setRoutingCityKey(null);
+      if (!targetPt) {
+        showToast(
+          isEffectivelyOffline
+            ? `Conecte-se à internet para traçar rota até ${city.name}.`
+            : `Não foi possível localizar ${city.name} - ${city.state}.`
+        );
+        return;
+      }
+
+      const label = `${city.name} - ${city.state}`;
+      setDestination(targetPt);
+      setDestinationLabel(label);
+      setRecentPlaces((prev) => {
+        const filtered = prev.filter((p) => haversineDistanceM(p, targetPt!) > 200);
+        return [
+          {
+            name: label,
+            subtitle: `Cidade · ${city.state}, Brasil`,
+            lat: targetPt!.lat,
+            lng: targetPt!.lng,
+            city: city.name,
+          },
+          ...filtered,
+        ].slice(0, 8);
+      });
+      setActiveTab('rota');
+      setMobileSheetOpen(true);
+      setFlyToTarget({ lat: targetPt.lat, lng: targetPt.lng, zoom: 11, ts: Date.now() });
+      const startPt = hasGpsFix ? driverLocation : origin ?? driverLocation;
+      await calculateRoute(startPt, targetPt);
+    },
+    [isEffectivelyOffline, showToast, hasGpsFix, driverLocation, origin]
   );
 
   // Calculate route (online OSRM or real offline A* road graph!)
@@ -1843,12 +1938,14 @@ export default function App() {
     const topRisk = inRisks[0] ?? null;
     setActiveRiskArea(topRisk);
     if (topRisk && (isNavigating || liveTracking) && settings.announceRiskAreas && settings.copilotActive) {
-      alertAudio.play('risk', `risk-${topRisk.id}`, 90000);
-      voiceNav.speak(
-        `Atenção: você está entrando em área de atenção histórica, ${topRisk.name}.`,
-        `risk-${topRisk.id}`,
-        90000
-      );
+      if (!settings.speakOnlyWhenCalled) {
+        alertAudio.play('risk', `risk-${topRisk.id}`, 90000);
+        voiceNav.speak(
+          `Atenção: você está entrando em área de atenção histórica, ${topRisk.name}.`,
+          `risk-${topRisk.id}`,
+          90000
+        );
+      }
       if (m.localNotificationsEnabled) {
         showLocalNotification(
           'Área de atenção histórica',
@@ -1879,23 +1976,25 @@ export default function App() {
           closestCam.camera.reliableLimit &&
           closestCam.camera.maxSpeedKmh !== null &&
           m.driverSpeedKmh > closestCam.camera.maxSpeedKmh + 3;
-        alertAudio.play(
-          isOverSpeed ? 'overspeed' : 'radar',
-          `cam-${closestCam.camera.id}`,
-          isOverSpeed ? 12000 : 45000
-        );
-        const limitPhrase =
-          closestCam.camera.reliableLimit && closestCam.camera.maxSpeedKmh
-            ? `de ${closestCam.camera.maxSpeedKmh} quilômetros por hora`
-            : 'com limite não informado';
         const distRound = Math.max(50, Math.round(closestCam.distanceM / 50) * 50);
-        voiceNav.speak(
-          isOverSpeed
-            ? `Reduza a velocidade! Radar ${limitPhrase} a ${distRound} metros.`
-            : `Atenção: radar ${limitPhrase} a ${distRound} metros.`,
-          `cam-${closestCam.camera.id}`,
-          45000
-        );
+        if (!settings.speakOnlyWhenCalled) {
+          const limitPhrase =
+            closestCam.camera.reliableLimit && closestCam.camera.maxSpeedKmh
+              ? `de ${closestCam.camera.maxSpeedKmh} quilômetros por hora`
+              : 'com limite não informado';
+          alertAudio.play(
+            isOverSpeed ? 'overspeed' : 'radar',
+            `cam-${closestCam.camera.id}`,
+            isOverSpeed ? 12000 : 45000
+          );
+          voiceNav.speak(
+            isOverSpeed
+              ? `Reduza a velocidade! Radar ${limitPhrase} a ${distRound} metros.`
+              : `Atenção: radar ${limitPhrase} a ${distRound} metros.`,
+            `cam-${closestCam.camera.id}`,
+            45000
+          );
+        }
         if (m.localNotificationsEnabled) {
           showLocalNotification(
             isOverSpeed ? 'Acima do limite — Radar à frente' : 'Radar à frente',
@@ -1939,17 +2038,19 @@ export default function App() {
       const label = estimateIncidentCategoryLabel(topAssessment.incident.category);
       const distRound = Math.max(50, Math.round(topAssessment.distanceM / 50) * 50);
       const cooldownMs = topAssessment.riskLevel === 'critico' ? 28000 : 50000;
-      alertAudio.play(
-        topAssessment.riskLevel === 'critico' ? 'overspeed' : 'hazard',
-        `inc-${topAssessment.incident.id}`,
-        cooldownMs
-      );
-      voiceNav.speak(
-        topAssessment.speakMessage,
-        `inc-${topAssessment.incident.id}`,
-        cooldownMs,
-        topAssessment.riskLevel === 'critico'
-      );
+      if (!settings.speakOnlyWhenCalled) {
+        alertAudio.play(
+          topAssessment.riskLevel === 'critico' ? 'overspeed' : 'hazard',
+          `inc-${topAssessment.incident.id}`,
+          cooldownMs
+        );
+        voiceNav.speak(
+          topAssessment.speakMessage,
+          `inc-${topAssessment.incident.id}`,
+          cooldownMs,
+          topAssessment.riskLevel === 'critico'
+        );
+      }
       if (m.localNotificationsEnabled) {
         showLocalNotification(
           topAssessment.riskLevel === 'critico' ? `ALERTA CRÍTICO: ${label}` : label,
@@ -1960,7 +2061,7 @@ export default function App() {
     }
 
     // Optional traffic signal voice alert
-    if ((isNavigating || liveTracking) && settings.announceTrafficSignals && settings.copilotActive) {
+    if ((isNavigating || liveTracking) && settings.announceTrafficSignals && settings.copilotActive && !settings.speakOnlyWhenCalled) {
       for (const sig of m.mergedSignals) {
         const d = haversineDistanceM(driverLocation, sig);
         if (d <= 180) {
@@ -1978,7 +2079,9 @@ export default function App() {
         offRouteCountRef.current += 1;
         if (offRouteCountRef.current >= 2 && !m.recalculating) {
           offRouteCountRef.current = 0;
-          voiceNav.speak('Você saiu da rota. Recalculando.', 'recalc', 15000, true);
+          if (!settings.speakOnlyWhenCalled) {
+            voiceNav.speak('Você saiu da rota. Recalculando.', 'recalc', 15000, true);
+          }
           showToast('Recalculando rota automaticamente...');
           void m.calculateRoute(driverLocation, m.destination, true);
         }
@@ -1993,6 +2096,7 @@ export default function App() {
     liveTracking,
     isSimulating,
     settings.copilotActive,
+    settings.speakOnlyWhenCalled,
     settings.announceCities,
     settings.announceRiskAreas,
     settings.announceTrafficSignals,
@@ -2044,9 +2148,9 @@ export default function App() {
     };
   }, [selectedRoute, driverLocation]);
 
-  // Announce upcoming maneuver during active navigation (gated by independent Copilot toggle)
+  // Announce upcoming maneuver during active navigation (only when automatic voice alerts are enabled)
   useEffect(() => {
-    if (!isNavigating || !navMetrics.currentStep || !settings.copilotActive) return;
+    if (!isNavigating || !navMetrics.currentStep || !settings.copilotActive || settings.speakOnlyWhenCalled) return;
     if (navMetrics.distanceToStepM <= 260 && navMetrics.distanceToStepM >= 40) {
       voiceNav.speak(
         `Em ${Math.round(navMetrics.distanceToStepM / 10) * 10} metros, ${navMetrics.currentStep.instruction}.`,
@@ -2054,7 +2158,7 @@ export default function App() {
         28000
       );
     }
-  }, [isNavigating, settings.copilotActive, navMetrics.currentStep?.instruction, Math.floor(navMetrics.distanceToStepM / 50)]);
+  }, [isNavigating, settings.copilotActive, settings.speakOnlyWhenCalled, navMetrics.currentStep?.instruction, Math.floor(navMetrics.distanceToStepM / 50)]);
 
   // Record completed/ended driven trip into persistent local history
   const recordTrip = useCallback(
@@ -2095,13 +2199,15 @@ export default function App() {
       if (sample.finished) {
         setIsPaused(true);
         recordTrip(selectedRoute, destinationLabel);
-        voiceNav.speak('Você chegou ao seu destino.', 'arrive', 10000, true);
+        if (!settings.speakOnlyWhenCalled) {
+          voiceNav.speak('Você chegou ao seu destino.', 'arrive', 10000, true);
+        }
         showToast('Destino alcançado! Viagem salva no histórico.');
       }
     }, intervalMs);
 
     return () => window.clearInterval(timer);
-  }, [isNavigating, isSimulating, isPaused, selectedRoute, activeSpeedLimit.value, destinationLabel, recordTrip, showToast]);
+  }, [isNavigating, isSimulating, isPaused, selectedRoute, activeSpeedLimit.value, destinationLabel, recordTrip, showToast, settings.speakOnlyWhenCalled]);
 
   // Clean up real GPS watches on stop/unmount
   useEffect(() => {
@@ -2141,6 +2247,7 @@ export default function App() {
 
   const startHandsFreeRef = useRef<(() => boolean) | null>(null);
   const stopHandsFreeRef = useRef<(() => void) | null>(null);
+  const endConversationRef = useRef<(() => void) | null>(null);
 
   const speakRouteStartBriefing = useCallback(
     (route: RouteOption) => {
@@ -2150,7 +2257,7 @@ export default function App() {
         route.passesRiskAreas.length > 0
           ? `Atenção: cruza área histórica (${route.passesRiskAreas.join(', ')}). `
           : '';
-      const msg = `Copiloto RotaLivre pronto! Rota de ${formatDistance(route.distanceM)} (${formatDuration(route.durationS)}). ${citiesTxt}${route.speedCamerasCount} radares e ${route.trafficSignalsCount} semáforos cadastrados. ${riskTxt}Mantenha os olhos na pista — você pode conversar comigo por voz a qualquer momento.`;
+      const msg = `Copiloto RotaLivre pronto! Rota de ${formatDistance(route.distanceM)} (${formatDuration(route.durationS)}). ${citiesTxt}${route.speedCamerasCount} radares e ${route.trafficSignalsCount} semáforos cadastrados. ${riskTxt}Diga "Ei IA" ou "Rota Livre" quando quiser conversar.`;
       setCopilotMessages((prev) => [
         ...prev,
         {
@@ -2161,14 +2268,17 @@ export default function App() {
           timestamp: formatTimeClock(new Date().toISOString()),
         },
       ]);
-      const spokenStart = `Pronto, motorista! Mantenha os olhos na pista. Rota de ${formatDistance(route.distanceM)} com ${route.speedCamerasCount} radares cadastrados. ${route.steps[0]?.instruction ?? 'Siga a rota destacada'}. Pode falar comigo a qualquer momento que eu respondo por voz.`;
-      voiceNav.speak(spokenStart, 'start-nav', 5000, true, () => {
-        if (isNavigatingRef.current && settings.copilotActive && settings.voiceEnabled) {
-          startHandsFreeRef.current?.();
-        }
-      });
+      // Only speak route start automatically if the user opted in to automatic voice alerts
+      if (!settings.speakOnlyWhenCalled) {
+        const spokenStart = `Pronto, motorista! Rota de ${formatDistance(route.distanceM)} com ${route.speedCamerasCount} radares cadastrados. ${route.steps[0]?.instruction ?? 'Siga a rota destacada'}.`;
+        voiceNav.speak(spokenStart, 'start-nav', 5000, true, () => {
+          if (isNavigatingRef.current && settings.copilotActive && settings.voiceEnabled) {
+            startHandsFreeRef.current?.();
+          }
+        });
+      }
     },
-    [settings.copilotActive, settings.voiceEnabled]
+    [settings.copilotActive, settings.voiceEnabled, settings.speakOnlyWhenCalled]
   );
 
   // Apply a real device GPS fix (Google Maps / Uber / 99 continuous tracking)
@@ -2392,7 +2502,9 @@ export default function App() {
       lng: driverLocation.lng - 0.0045,
     };
     setDriverLocation(deviated);
-    voiceNav.speak('Você saiu da rota. Recalculando agora.', 'detour', 2000, true);
+    if (!settings.speakOnlyWhenCalled) {
+      voiceNav.speak('Você saiu da rota. Recalculando agora.', 'detour', 2000, true);
+    }
     showToast('Desvio detectado — recalculando rota automaticamente...');
     const newRoute = await calculateRoute(deviated, destination, true);
     if (newRoute) {
@@ -2687,23 +2799,25 @@ export default function App() {
     async (text: string, voiceMode = false) => {
       const normalizedVoice = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-      // Instant command: stop speaking right away (never ramble when told to stop!)
+      // Instant command: stop speaking right away and return to wake-word standby
       if (
-        /^(para|parar|espera|pausa|chega|quieto|quieta|cala)$/.test(normalizedVoice.trim()) ||
+        /^(para|parar|espera|pausa|chega|quieto|quieta|cala|obrigado|obrigada|valeu|tchau|encerrar|pode encerrar)$/.test(
+          normalizedVoice.trim()
+        ) ||
         /(para de falar|parar de falar|cala a boca|fica quieto|fica quieta|silencio|silenciar|chega de falar|parar voz|para a voz|pausa a voz|para ia|calar ia)/.test(
           normalizedVoice
         )
       ) {
         voiceNav.stop();
-        updateSettings({ voiceEnabled: false });
-        showToast('Voz pausada. Diga "pode falar" ou toque no ícone de som para reativar.');
+        endConversationRef.current?.();
+        showToast('Em espera — diga "Ei IA" ou "Rota Livre" quando precisar.');
         setCopilotMessages((prev) => [
           ...prev,
           { id: `u-${Date.now()}`, role: 'user', text, timestamp: formatTimeClock(new Date().toISOString()) },
           {
             id: `a-${Date.now() + 1}`,
             role: 'assistant',
-            text: 'Ok, fiquei em silêncio. Continuo acompanhando o mapa e ouvindo você.',
+            text: 'Ok, fiquei em silêncio. Só me chame com "Ei IA" ou "Rota Livre" quando precisar.',
             engine: 'offline-local',
             timestamp: formatTimeClock(new Date().toISOString()),
           },
@@ -2946,24 +3060,33 @@ export default function App() {
     ]
   );
 
-  // Zero-touch hands-free two-way voice conversation (auto-starts & supports voice barge-in!)
+  // Gemini/ChatGPT-style wake-word assistant: stays silent until called ("Ei IA" / "Rota Livre")
   const handsFree = useHandsFreeCopilot({
     isNavigating,
     isThinking: copilotThinking,
     copilotActive: settings.copilotActive,
     voiceEnabled: settings.voiceEnabled,
     autoStart: settings.alwaysListen,
+    requireWakeWord: true,
     allowOutsideNavigation: true,
     keepScreenAwake: true,
     onTranscript: (spokenText) => {
       void handleAskCopilot(spokenText, true);
     },
+    onWakeDetected: () => {
+      alertAudio.play('info', 'wake-chime', 800);
+      if (settings.voiceEnabled) {
+        voiceNav.speak('Oi, pode falar.', 'wake-ack', 1200, true);
+      }
+      showToast('Estou ouvindo — pode falar!');
+    },
     onVoiceInterrupt: () => {
-      showToast('Fala interrompida por voz — pode falar.');
+      showToast('Fala interrompida — diga "Ei IA" quando precisar.');
     },
   });
   startHandsFreeRef.current = handsFree.start;
   stopHandsFreeRef.current = handsFree.stop;
+  endConversationRef.current = handsFree.endConversation;
 
   const handleStopSpeaking = useCallback(() => {
     handsFree.interruptSpeech(true);
@@ -3043,8 +3166,8 @@ export default function App() {
       backgroundAudio.updateMetadata(title, artist, `RotaLivre · ${currentCity ?? 'GPS'}`);
     } else {
       backgroundAudio.updateMetadata(
-        'Copiloto IA ouvindo',
-        currentStreet?.roadName ? `${currentStreet.roadName} · ${currentCity ?? ''}` : 'Pronto para comandos de voz',
+        handsFree.state === 'listening' ? 'IA ouvindo você' : 'Em espera — diga "Ei IA"',
+        currentStreet?.roadName ? `${currentStreet.roadName} · ${currentCity ?? ''}` : 'Chame com "Ei IA" ou "Rota Livre"',
         'RotaLivre GPS'
       );
     }
@@ -3065,18 +3188,24 @@ export default function App() {
       return;
     }
     if (handsFree.isAiSpeaking) {
-      handsFree.interruptSpeech(true);
-      showToast('Fala interrompida — pode falar agora.');
+      handsFree.interruptSpeech(false);
+      showToast('Fala interrompida — em espera.');
       return;
     }
-    const nextOn = handsFree.toggle();
-    if (nextOn) {
+    if (!handsFree.enabled) {
       updateSettings({ copilotActive: true, voiceEnabled: true, alwaysListen: true });
-      showToast('Sem toque ativo! Pode falar ou dizer "para" para interromper.');
-      voiceNav.speak('Estou ouvindo. Pode falar sem tocar na tela.', undefined, 0, true);
+      handsFree.activateConversation();
+      alertAudio.play('info', 'wake-chime', 500);
+      showToast('Pode falar! Depois é só dizer "Ei IA" ou "Rota Livre".');
+      return;
+    }
+    if (handsFree.state === 'listening') {
+      handsFree.endConversation();
+      showToast('Em espera — diga "Ei IA" ou "Rota Livre" para chamar.');
     } else {
-      updateSettings({ alwaysListen: false });
-      showToast('Escuta automática pausada.');
+      handsFree.activateConversation();
+      alertAudio.play('info', 'wake-chime', 500);
+      showToast('Pode falar agora!');
     }
   }, [handsFree, updateSettings, showToast]);
 
@@ -3149,24 +3278,130 @@ export default function App() {
           </div>
 
           {/* Search input */}
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={isEffectivelyOffline ? 'Buscar nos mapas offline...' : 'Para onde vamos? (rua, cidade, aeroporto)'}
-              className="w-full h-12 pl-10 pr-10 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-slate-600"
-                aria-label="Limpar busca"
-              >
-                <X className="w-4 h-4" />
-              </button>
+          <div className="space-y-2">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (searchCityMatches.length > 0 && searchResults[0]?.category !== 'Cidade') {
+                      void handleRouteToCity(searchCityMatches[0]);
+                    } else if (searchResults.length > 0) {
+                      void handleSelectPlace(searchResults[0]);
+                    } else if (searchCityMatches.length > 0) {
+                      void handleRouteToCity(searchCityMatches[0]);
+                    }
+                  }
+                }}
+                placeholder={isEffectivelyOffline ? 'Digite cidade ou endereço offline...' : 'Para onde vamos? (cidade, rua, local)'}
+                className="w-full h-12 pl-10 pr-10 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-slate-600"
+                  aria-label="Limpar busca"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Instant City & Address Suggestions directly under the search box */}
+            {searchQuery.trim().length >= 2 && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-sm overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {searchCityMatches.length > 0 && (
+                  <div>
+                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800/70 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                      <span>Cidades do Brasil</span>
+                      <span>Toque para traçar rota</span>
+                    </div>
+                    {searchCityMatches.slice(0, 5).map((city) => {
+                      const cityKey = `${city.name}-${city.state}`;
+                      const isLoadingCity = routingCityKey === cityKey;
+                      return (
+                        <button
+                          key={`sc-${city.id}-${cityKey}`}
+                          type="button"
+                          onClick={() => void handleRouteToCity(city)}
+                          className="w-full px-3 py-2.5 flex items-center gap-2.5 text-left hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
+                        >
+                          <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                            {isLoadingCity ? (
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Building2 className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {city.name} - {city.state}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              Cidade · {city.region}
+                            </div>
+                          </div>
+                          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 rounded-lg whitespace-nowrap shrink-0">
+                            Rota
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {searchResults.length > 0 && (
+                  <div>
+                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800/70 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Endereços e locais
+                    </div>
+                    {searchResults.slice(0, 6).map((place) => {
+                      const dist = formatDistance(haversineDistanceM(driverLocation, place));
+                      return (
+                        <button
+                          key={`inst-${place.id}`}
+                          type="button"
+                          onClick={() => void handleSelectPlace(place)}
+                          className="w-full px-3 py-2.5 flex items-center gap-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                        >
+                          <div className="w-8 h-8 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                            <MapPin className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {place.name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {place.subtitle}
+                            </div>
+                          </div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap shrink-0">
+                            {dist}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {searchLoading && searchResults.length === 0 && searchCityMatches.length === 0 && (
+                  <div className="px-3 py-3 text-xs text-slate-500 flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Buscando cidades e endereços...</span>
+                  </div>
+                )}
+
+                {!searchLoading && searchResults.length === 0 && searchCityMatches.length === 0 && (
+                  <div className="px-3 py-3 text-xs text-slate-500">
+                    Nenhuma cidade ou local encontrado para &ldquo;{searchQuery}&rdquo;.
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -3444,10 +3679,10 @@ export default function App() {
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => handleJumpToCity(c)}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 transition-colors"
+                      onClick={() => void handleRouteToCity(c)}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 transition-colors flex items-center gap-1"
                     >
-                      {c.name} · {c.state}
+                      <span>{c.name} · {c.state}</span>
                     </button>
                   ))
                 )}
@@ -3554,14 +3789,22 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80">
+            <div className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80">
               <Flag className="w-3.5 h-3.5 text-red-600 shrink-0 ml-0.5" />
-              <input
-                type="text"
-                readOnly
-                value={destinationLabel || 'Escolha um destino na aba Explorar'}
-                className="flex-1 bg-transparent text-xs font-medium text-slate-900 dark:text-slate-100 truncate focus:outline-none"
-              />
+              <button
+                type="button"
+                onClick={() => setActiveTab('explorar')}
+                className="flex-1 text-left text-xs font-medium text-slate-900 dark:text-slate-100 truncate"
+              >
+                {destinationLabel || 'Toque para digitar cidade ou destino'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('explorar')}
+                className="text-xs text-blue-600 dark:text-blue-400 font-semibold px-2 py-1 hover:underline whitespace-nowrap"
+              >
+                Buscar
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -3569,9 +3812,9 @@ export default function App() {
                   setMobileSheetOpen(false);
                   showToast('Toque no mapa para definir o destino.');
                 }}
-                className="text-xs text-blue-600 dark:text-blue-400 font-medium px-2 py-1 hover:underline whitespace-nowrap"
+                className="text-xs text-slate-600 dark:text-slate-300 font-medium px-2 py-1 hover:underline whitespace-nowrap"
               >
-                No mapa
+                Mapa
               </button>
             </div>
 
@@ -3735,23 +3978,24 @@ export default function App() {
                 })}
               </div>
 
-              {/* Start Navigation Actions */}
+              {/* Primary Start Route Action (Real GPS turn-by-turn) + Optional Simulate */}
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={startSimulatedNavigation}
-                  className="flex-1 min-h-[46px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
+                  onClick={startRealGpsNavigation}
+                  className="flex-1 min-h-[54px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-bold flex items-center justify-center gap-2 shadow-lg transition-colors"
                 >
-                  <Play className="w-4 h-4" />
-                  <span>Simular trajeto</span>
+                  <Navigation className="w-5 h-5" />
+                  <span>Iniciar rota</span>
                 </button>
                 <button
                   type="button"
-                  onClick={startRealGpsNavigation}
-                  className="min-h-[46px] px-4 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-semibold flex items-center justify-center gap-2 hover:opacity-90 transition-opacity whitespace-nowrap"
+                  onClick={startSimulatedNavigation}
+                  className="min-h-[54px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  title="Testar o trajeto simulando o carro na rota"
                 >
-                  <Navigation className="w-4 h-4" />
-                  <span>GPS real</span>
+                  <Play className="w-4 h-4" />
+                  <span>Simular</span>
                 </button>
               </div>
 
@@ -4159,8 +4403,49 @@ export default function App() {
         fitBoundsTarget={fitBoundsTarget}
       />
 
-      {/* COMPACT LIVE STREET & COPILOT STRIP ON MAP (when not navigating) */}
-      {!isNavigating && !mobileSheetOpen && currentStreet && (
+      {/* FLOATING ROUTE PREVIEW & ONE-TAP "INICIAR ROTA" BAR (when a route is calculated) */}
+      {!isNavigating && !mobileSheetOpen && selectedRoute && (
+        <div className="fixed bottom-[76px] lg:bottom-5 left-3 right-16 lg:right-auto lg:left-[404px] z-20 lg:w-[400px] rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-2xl backdrop-blur-md p-3 flex items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-baseline gap-2">
+              <span className="font-display text-lg font-bold text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                {formatDuration(selectedRoute.durationS)}
+              </span>
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                · {formatDistance(selectedRoute.distanceM)}
+              </span>
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              {destinationLabel || 'Destino selecionado'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={startRealGpsNavigation}
+            className="min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center gap-1.5 shadow-md whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Navigation className="w-4 h-4" />
+            <span>Iniciar rota</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRoutes([]);
+              setSelectedRouteId(null);
+              setDestination(null);
+              setDestinationLabel('');
+            }}
+            className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+            aria-label="Cancelar rota"
+            title="Cancelar rota"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* COMPACT LIVE STREET & COPILOT STRIP ON MAP (when not navigating and no route preview) */}
+      {!isNavigating && !mobileSheetOpen && !selectedRoute && currentStreet && (
         <div className="fixed bottom-[76px] lg:bottom-5 left-3 lg:left-[404px] z-20 max-w-[68vw] sm:max-w-sm rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-lg backdrop-blur-md px-3.5 py-2 flex items-center gap-2.5">
           <MapPin className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
           <div className="min-w-0">
@@ -4338,20 +4623,26 @@ export default function App() {
                 type="button"
                 onClick={handleToggleVoiceConversation}
                 className={`flex-1 min-h-[42px] px-3.5 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all whitespace-nowrap ${
-                  handsFree.enabled
-                    ? handsFree.isAiSpeaking
-                      ? 'bg-blue-600 hover:bg-blue-700 text-white ring-2 ring-blue-300'
-                      : 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-300 animate-pulse'
-                    : 'bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 shadow-sm'
+                  handsFree.isAiSpeaking
+                    ? 'bg-blue-600 hover:bg-blue-700 text-white ring-2 ring-blue-300'
+                    : handsFree.state === 'listening'
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-300 animate-pulse'
+                    : handsFree.state === 'standby'
+                    ? 'bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 shadow-sm'
+                    : 'bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100'
                 }`}
-                aria-label={handsFree.enabled ? 'Pausar conversa com IA' : 'Falar com a IA'}
+                aria-label={handsFree.state === 'listening' ? 'Encerrar conversa com IA' : 'Chamar IA por voz'}
               >
                 {handsFree.enabled ? <Mic className="w-4 h-4 shrink-0" /> : <MicOff className="w-4 h-4 shrink-0" />}
                 <span>
-                  {handsFree.enabled
-                    ? handsFree.isAiSpeaking
-                      ? 'Interromper IA'
-                      : 'Ouvindo você...'
+                  {handsFree.isAiSpeaking
+                    ? 'Parar IA'
+                    : handsFree.state === 'listening'
+                    ? 'Ouvindo você...'
+                    : handsFree.state === 'thinking'
+                    ? 'Pensando...'
+                    : handsFree.state === 'standby'
+                    ? 'Diga "Ei IA"'
                     : 'Falar IA'}
                 </span>
               </button>
@@ -4369,15 +4660,39 @@ export default function App() {
               )}
             </div>
 
-            {handsFree.enabled && (
-              <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium text-center leading-tight">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span
+                className={`truncate font-medium ${
+                  handsFree.state === 'listening'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : handsFree.state === 'denied'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
                 {handsFree.state === 'denied'
-                  ? 'Permita o microfone uma vez para conversar sem tocar na tela.'
+                  ? 'Permita o microfone uma vez.'
                   : handsFree.isAiSpeaking
-                  ? 'Diga "para" ou "silêncio" para interromper sem tocar na tela.'
-                  : 'Escuta sem toque ativa — pode falar a qualquer momento.'}
-              </div>
-            )}
+                  ? 'Diga "para" para silenciar.'
+                  : handsFree.state === 'listening'
+                  ? 'Pode falar agora...'
+                  : 'Só responde quando chamar ("Ei IA").'}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSettings({ speakOnlyWhenCalled: !settings.speakOnlyWhenCalled })
+                }
+                className={`px-2 py-0.5 rounded-md font-semibold shrink-0 transition-colors ${
+                  settings.speakOnlyWhenCalled
+                    ? 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                    : 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                }`}
+                title="Alternar se a IA também lê alertas de trânsito e radares automaticamente"
+              >
+                {settings.speakOnlyWhenCalled ? 'Alertas: mudo' : 'Alertas: voz'}
+              </button>
+            </div>
 
             {(favorites.casa || favorites.trabalho) && (
               <div className="flex items-center gap-2">
@@ -4812,20 +5127,24 @@ export default function App() {
               type="button"
               onClick={handleToggleVoiceConversation}
               className={`h-12 px-3.5 rounded-2xl font-bold text-xs shadow-lg flex items-center gap-1.5 shrink-0 transition-all whitespace-nowrap ${
-                handsFree.enabled
-                  ? handsFree.isAiSpeaking
-                    ? 'bg-blue-600 text-white ring-2 ring-blue-300'
-                    : 'bg-emerald-600 text-white ring-2 ring-emerald-300 animate-pulse'
+                handsFree.isAiSpeaking
+                  ? 'bg-blue-600 text-white ring-2 ring-blue-300'
+                  : handsFree.state === 'listening'
+                  ? 'bg-emerald-600 text-white ring-2 ring-emerald-300 animate-pulse'
                   : 'bg-slate-900/95 hover:bg-slate-800 text-white border border-white/20'
               }`}
-              aria-label={handsFree.enabled ? 'Pausar conversa com IA' : 'Falar com a IA'}
+              aria-label={handsFree.state === 'listening' ? 'Encerrar conversa com IA' : 'Chamar IA por voz'}
             >
               {handsFree.enabled ? <Mic className="w-4 h-4 shrink-0" /> : <MicOff className="w-4 h-4 shrink-0" />}
               <span>
-                {handsFree.enabled
-                  ? handsFree.isAiSpeaking
-                    ? 'Parar'
-                    : 'Ouvindo'
+                {handsFree.isAiSpeaking
+                  ? 'Parar'
+                  : handsFree.state === 'listening'
+                  ? 'Ouvindo'
+                  : handsFree.state === 'thinking'
+                  ? '...'
+                  : handsFree.state === 'standby'
+                  ? 'Ei IA'
                   : 'Falar IA'}
               </span>
             </button>
